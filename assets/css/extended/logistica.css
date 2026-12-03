@@ -10,6 +10,8 @@
   --c-spedito:     #7e22ce;
   --c-concluso:    #475569;
   --pos: #15803d; --neg: #b91c1c;
+  --assignment-a: #85d7ff;
+  --assignment-b: #ffe16b;
   --photo: #e7e2dc;
   --card: var(--entry);
   --line: var(--border);
@@ -114,6 +116,50 @@
 .lg-link { background: none; border: 0; padding: 0; color: var(--primary); text-decoration: underline; cursor: pointer; font-size: 14px; }
 .lg-emptyres { text-align: center; padding: 40px 0; color: var(--muted); }
 
+/* ---------- Assegnazioni di vendita ---------- */
+.lg-assignment-filters { margin-top: 20px; }
+.lg .lg-assignment-filters h2 { margin-bottom: 8px; }
+.lg-assignment-filters > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.lg-assignment-filters button {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 5px 11px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--primary);
+  font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.lg-assignment-filters button:hover { border-color: var(--primary); }
+.lg-assignment-filters button[aria-pressed="true"] { border-color: var(--primary); background: var(--primary); color: var(--theme); }
+.lg-assignment-filters b {
+  display: grid; place-items: center; min-width: 24px; min-height: 22px; padding: 0 5px;
+  border-radius: 6px; background: var(--line); color: var(--primary); font-variant-numeric: tabular-nums;
+}
+.lg-assignment-filters [data-assegnazione="andrea"] b,
+.lg-assignment-a { background: var(--assignment-a); color: #10253b; }
+.lg-assignment-filters [data-assegnazione="benny"] b,
+.lg-assignment-b { background: var(--assignment-b); color: #382600; }
+.lg-assignment-filters [data-assegnazione="entrambi"] b {
+  background: linear-gradient(90deg, var(--assignment-a) 50%, var(--assignment-b) 50%); color: #10253b;
+}
+.lg-assignment-notice { margin-top: 12px; }
+.lg-assignment-badge {
+  position: absolute; top: 10px; right: 10px; display: flex; overflow: hidden;
+  border-radius: 9px; box-shadow: 0 2px 6px rgba(0,0,0,.24);
+}
+.lg-assignment-badge > span {
+  display: grid; place-items: center; width: 44px; height: 44px;
+  font-size: 28px; font-weight: 800; line-height: 1;
+}
+.lg-assignment-control {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  border-top: 1px solid var(--line); font-size: 13px; font-weight: 600; color: var(--muted);
+}
+.lg-assignment-control span { white-space: nowrap; }
+.lg-assignment-control select {
+  flex: 1; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--card); color: var(--primary); font: inherit; font-size: 16px; cursor: pointer;
+}
+.lg-assignment-control select:disabled { opacity: .65; cursor: wait; }
+.lg-assignment-control select:focus-visible,
+.lg-assignment-filters button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
 /* ---------- Schede ---------- */
 .lg-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 16px; }
 .lg-card {
@@ -123,6 +169,8 @@
 }
 .lg-card:hover { transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,.08); border-color: color-mix(in srgb, var(--c) 45%, var(--line)); }
 .lg-card[hidden], .lg-table tr[hidden] { display: none; }
+.lg-card-link { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.lg-card-link:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; border-radius: var(--r); }
 .lg-cb { display: flex; flex-direction: column; padding: 14px 16px 16px; flex: 1; }
 .lg-cb-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
 .lg-id { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 700; font-size: 15px; letter-spacing: -.01em; }
@@ -583,6 +631,10 @@ label.lg-btn { display: inline-flex; align-items: center; }
   /* schede: due per riga */
   .lg-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .lg-card { border-radius: 10px; }
+  .lg-assignment-badge { top: auto; right: 6px; bottom: 6px; }
+  .lg-assignment-badge > span { width: 32px; height: 32px; font-size: 23px; }
+  .lg-assignment-control { display: grid; gap: 4px; padding: 6px 7px; font-size: 11px; }
+  .lg-assignment-control select { width: 100%; padding-inline: 5px; }
   .lg-card:hover { transform: none; box-shadow: none; }
   .lg-ph .lg-status { top: 6px; left: 6px; font-size: 10px; padding: 4px 7px; gap: 4px; }
   .lg-ph .lg-status .lg-dot { width: 6px; height: 6px; }

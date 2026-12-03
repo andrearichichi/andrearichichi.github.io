@@ -26,6 +26,13 @@
   LABEL.tenuta = 'Tenuta';
   var ORDER_ALL = ORDER.concat(['tenuta']);
 
+  var ASSEGNAZIONI = [
+    { key: 'nessuno', label: 'Nessuno', filtro: 'Non assegnate' },
+    { key: 'andrea', label: 'Andrea', filtro: 'Solo Andrea' },
+    { key: 'benny', label: 'Benny', filtro: 'Solo Benny' },
+    { key: 'entrambi', label: 'Andrea + Benny', filtro: 'Andrea + Benny' }
+  ];
+
   /* ---------------- utilità ---------------- */
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
@@ -101,11 +108,19 @@
       vetrina: function () { return sb.rpc('vetrina', { p: pass }).then(chk); },
       load: function () {
         return Promise.all([
-          sb.from('paia').select('id,dati,aggiornato').then(chk),
+          // La lettura funziona anche prima della migrazione, quando la colonna non esiste.
+          sb.from('paia').select().then(chk),
           sb.from('impostazioni').select('chiave,valore').then(chk)
         ]).then(function (res) {
           var imp = {}; res[1].forEach(function (r) { imp[r.chiave] = r.valore; });
-          return { paia: res[0].map(function (r) { var d = r.dati; d.id = r.id; d._agg = r.aggiornato; return d; }), imp: imp };
+          return {
+            assegnazioniAttive: !res[0].length || Object.prototype.hasOwnProperty.call(res[0][0], 'assegnazione'),
+            paia: res[0].map(function (r) {
+              var d = r.dati;
+              d.id = r.id; d._agg = r.aggiornato; d.assegnazione = r.assegnazione || 'nessuno';
+              return d;
+            }), imp: imp
+          };
         });
       },
       registro: function (o) {
@@ -116,9 +131,13 @@
       },
       nota: function (paio, testo) { return sb.rpc('aggiungi_evento', { p_paio: paio, p_testo: testo }).then(chk); },
       savePaio: function (p) {
-        var d = clone(p); delete d._agg;
+        var d = clone(p); delete d._agg; delete d.assegnazione;
         return sb.from('paia').update({ dati: d, aggiornato: new Date().toISOString() }).eq('id', p.id).select('id').then(chk)
           .then(function (rows) { if (!rows || !rows.length) throw new Error('Salvataggio rifiutato (password cambiata?)'); });
+      },
+      assegnaPaio: function (id, assegnazione) {
+        return sb.from('paia').update({ assegnazione: assegnazione }).eq('id', id).select('id').then(chk)
+          .then(function (rows) { if (!rows || !rows.length) throw new Error('Modifica rifiutata (password cambiata?)'); });
       },
       saveImp: function (chiave, valore) {
         return sb.from('impostazioni').upsert({ chiave: chiave, valore: valore }).then(chk);
@@ -239,10 +258,12 @@
      ===================================================================== */
   var S = {
     be: null, paia: [], imp: {}, loaded: false, lastSync: null, syncing: false,
-    stato: '', editing: false, pendingRefresh: false, allegati: {}, allegatiFor: null, reg: null, chi: store('lg-chi') || ''
+    stato: '', editing: false, pendingRefresh: false, allegati: {}, allegatiFor: null, reg: null, chi: store('lg-chi') || '',
+    assegnazioniAttive: false, assegnazioniInCorso: new Map(), filtroAssegnazione: ''
   };
   var filters = (function () { try { return JSON.parse(store('lg-filters') || '{}') || {}; } catch (e) { return {}; } })();
   S.stato = filters.st || '';
+  if (ASSEGNAZIONI.some(function (a) { return a.key === filters.a; })) S.filtroAssegnazione = filters.a;
 
   function byId(id) { for (var i = 0; i < S.paia.length; i++) if (S.paia[i].id === id) return S.paia[i]; return null; }
   function sortById(a, b) { return a.id.localeCompare(b.id, undefined, { numeric: true }); }
@@ -397,20 +418,25 @@
      Sincronizzazione
      ===================================================================== */
   function refresh(changedId) {
-    if (!S.be || S.syncing) return Promise.resolve();
+    if (!S.be) return Promise.resolve();
+    if (changedId && S.allegatiFor === changedId) S.allegatiFor = null;
+    if (S.syncing) { S.again = true; return S.syncP; }
     S.syncing = true;
-    return Promise.all([S.be.load(), S.be.registro({ limit: 200 })]).then(function (res) {
+    S.syncP = Promise.all([S.be.load(), S.be.registro({ limit: 200 })]).then(function (res) {
       var d = res[0]; S.reg = res[1];
       S.paia = d.paia.sort(sortById); S.imp = d.imp || {}; S.loaded = true; S.lastSync = new Date();
+      S.assegnazioniAttive = !!d.assegnazioniAttive;
       updateBell();
       S.syncing = false;
-      if (changedId && S.allegatiFor === changedId) S.allegatiFor = null;
       if (S.editing) { S.pendingRefresh = true; showSyncBadge(); return; }
       rerender();
     }).catch(function (e) {
       S.syncing = false;
       toast('Errore di sincronizzazione: ' + (e.message || e), true);
+    }).then(function () {
+      if (S.again) { S.again = false; return refresh(); }
     });
+    return S.syncP;
   }
 
   function showSyncBadge() {
@@ -651,10 +677,28 @@
   /* =====================================================================
      LISTA
      ===================================================================== */
+  function badgeAssegnazione(assegnazione) {
+    if (assegnazione === 'nessuno') return '';
+    var nome = ASSEGNAZIONI.find(function (a) { return a.key === assegnazione; }).label;
+    return '<span class="lg-assignment-badge" role="img" aria-label="In vendita da ' + nome + '" title="In vendita da ' + nome + '">' +
+      (assegnazione !== 'benny' ? '<span class="lg-assignment-a" aria-hidden="true">A</span>' : '') +
+      (assegnazione !== 'andrea' ? '<span class="lg-assignment-b" aria-hidden="true">B</span>' : '') + '</span>';
+  }
+
+  function selectAssegnazione(p, assegnazione) {
+    if (!S.assegnazioniAttive) return '';
+    var pending = S.assegnazioniInCorso.get(p.id);
+    return '<label class="lg-assignment-control"><span>In vendita da</span>' +
+      '<select aria-label="In vendita da, paio ' + esc(p.id) + '"' + (pending ? ' disabled aria-busy="true"' : '') + '>' +
+      ASSEGNAZIONI.map(function (a) {
+        return '<option value="' + a.key + '"' + ((pending || assegnazione) === a.key ? ' selected' : '') + '>' + a.label + '</option>';
+      }).join('') + '</select></label>';
+  }
+
   function renderList() {
     var paia = S.paia, imp = S.imp;
     var tot = { costo: 0, listino: 0, incassato: 0, daInc: 0, margine: 0, magListino: 0, vendute: 0 };
-    var count = {}, taglie = {};
+    var count = {}, taglie = {}, assegnati = { andrea: 0, benny: 0, entrambi: 0, nessuno: 0 };
     paia.forEach(function (p) {
       var c = calc(p, paia, imp);
       tot.costo += c.costo; tot.listino += num(p.listino);
@@ -662,6 +706,7 @@
       else if (p.stato !== 'tenuta') tot.magListino += num(p.listino);
       count[p.stato] = (count[p.stato] || 0) + 1;
       taglie[p.taglia] = 1;
+      assegnati[p.assegnazione || 'nessuno']++;
     });
     var keep = paiaTenute(paia, imp);
     var recupero = tot.costo ? 100 * tot.incassato / tot.costo : 0;
@@ -692,22 +737,37 @@
       '<select id="f-taglia" aria-label="Taglia"><option value="">Tutte le taglie</option>' + tg.map(function (t) { return '<option value="' + t + '">Taglia ' + t + '</option>'; }).join('') + '</select>' +
       '<select id="f-sort" aria-label="Ordina"><option value="id">Ordina: ID</option><option value="taglia">Ordina: taglia</option><option value="nome">Ordina: modello</option><option value="stato">Ordina: stato</option><option value="listino-desc">Ordina: listino più alto</option><option value="vendita-desc">Ordina: venduto a di più</option><option value="margine-desc">Ordina: guadagno più alto</option></select>' +
       '<button type="button" id="csv" class="lg-btn">Esporta CSV</button>' +
-      '</section>' +
-      '<div class="lg-countbar"><span id="count"></span><button type="button" id="reset" class="lg-link" hidden>Azzera filtri</button></div>';
+      '</section>';
+
+    if (S.assegnazioniAttive) {
+      h += '<nav class="lg-assignment-filters" aria-labelledby="lg-assignment-title">' +
+        '<h2 id="lg-assignment-title">Venditori</h2><div>' +
+        [{ key: '', filtro: 'Tutte' }].concat(ASSEGNAZIONI.slice(1), ASSEGNAZIONI[0]).map(function (a) {
+          return '<button type="button" data-assegnazione="' + a.key + '" aria-pressed="' + (S.filtroAssegnazione === a.key) + '">' +
+            '<span>' + a.filtro + '</span> <b>' + (a.key ? assegnati[a.key] : paia.length) + '</b></button>';
+        }).join('') + '</div></nav>';
+    } else if (!DEMO && paia.length) {
+      h += '<p class="lg-ferr lg-assignment-notice">Per attivare le assegnazioni, applica la migrazione delle paia in Supabase.</p>';
+    }
+
+    h += '<div class="lg-countbar"><span id="count" aria-live="polite"></span><button type="button" id="reset" class="lg-link" hidden>Azzera filtri</button></div>';
 
     h += '<section id="list" class="lg-cards">';
     paia.forEach(function (p) {
-      var c = calc(p, paia, imp);
-      h += '<a class="lg-card s-' + esc(p.stato) + '" href="#/' + esc(p.id) + '" data-ord="' + ordineDi(p.id) + '" data-id="' + esc(p.id) + '" data-sesso="' + esc(p.sesso) + '" data-stato="' + esc(p.stato) + '" data-taglia="' + esc(p.taglia) + '"' +
+      var c = calc(p, paia, imp), assegnazione = p.assegnazione || 'nessuno';
+      h += '<article class="lg-card s-' + esc(p.stato) + '" data-ord="' + ordineDi(p.id) + '" data-id="' + esc(p.id) + '" data-sesso="' + esc(p.sesso) + '" data-stato="' + esc(p.stato) + '" data-taglia="' + esc(p.taglia) + '"' +
         ' data-listino="' + num(p.listino) + '" data-vendita="' + c.vendita + '" data-margine="' + (c.venduta ? c.margine : -99999) + '" data-nome="' + esc(p.nome) + '"' +
+        ' data-assegnazione="' + assegnazione + '"' +
         ' data-search="' + esc([p.id, p.codice, p.nome, p.sesso, p.acquirente, p.canale, p.tracking, p.note].join(' ').toLowerCase()) + '">' +
-        '<div class="lg-ph"><img src="' + foto(p) + '" alt="' + esc(p.nome) + '" loading="lazy" width="1200" height="900"><span class="lg-status s-' + esc(p.stato) + '"><i class="lg-dot"></i>' + esc(etichettaStato(p)) + '</span></div>' +
+        '<a class="lg-card-link" href="#/' + esc(p.id) + '">' +
+        '<div class="lg-ph"><img src="' + foto(p) + '" alt="' + esc(p.nome) + '" loading="lazy" width="1200" height="900"><span class="lg-status s-' + esc(p.stato) + '"><i class="lg-dot"></i>' + esc(etichettaStato(p)) + '</span>' + badgeAssegnazione(assegnazione) + '</div>' +
         '<div class="lg-cb"><div class="lg-cb-top"><span class="lg-id">' + esc(p.id) + '</span><span class="lg-tg"><small>' + esc(p.sesso) + '</small> Tg <b>' + esc(p.taglia) + '</b></span></div>' +
         '<h3 class="lg-name">' + esc(p.nome) + '</h3><div class="lg-money">' +
         (c.venduta
           ? '<div><span>Venduta a</span><b>' + eur(c.vendita) + '</b></div><div><span>Guadagno</span><b class="' + (c.margine < 0 ? 'neg' : 'pos') + '">' + (c.margine > 0 ? '+' : '') + eur(c.margine) + '</b></div>'
           : '<div><span>Costo</span><b>' + eur(c.costo) + '</b></div><div><span>Listino</span><b>' + eur(p.listino) + '</b></div>') +
-        '</div>' + (p.acquirente ? '<p class="lg-buyer">Acquirente: <b>' + esc(p.acquirente) + '</b></p>' : '') + '</div></a>';
+        '</div>' + (p.acquirente ? '<p class="lg-buyer">Acquirente: <b>' + esc(p.acquirente) + '</b></p>' : '') + '</div></a>' +
+        selectAssegnazione(p, assegnazione) + '</article>';
     });
     h += '</section><p id="empty" class="lg-emptyres" hidden>Nessun paio corrisponde ai filtri.</p>';
 
@@ -723,7 +783,7 @@
   function bindList() {
     var q = $('#q'), fs = $('#f-sesso'), ft = $('#f-taglia'), so = $('#f-sort'), list = $('#list'), count = $('#count'), empty = $('#empty'), reset = $('#reset');
     fs.value = filters.s || ''; ft.value = filters.t || ''; so.value = filters.so || 'id';
-    var cards = $$('.lg-card', list);
+    var cards = $$('.lg-card', list), assignmentFilters = $$('.lg-assignment-filters button');
     var heads = [1, 2, 3].map(function (n) {
       var tot = cards.filter(function (c) { return c.dataset.ord === String(n); }).length;
       var el = document.createElement('div'); el.className = 'lg-ord-h'; el.dataset.ordH = n;
@@ -744,6 +804,7 @@
     }
     function apply() {
       var term = q.value.trim().toLowerCase(), n = 0;
+      var assignment = S.assegnazioniAttive ? S.filtroAssegnazione : '';
       var sorted = cards.slice().sort(cmp);
       heads.forEach(function (hd, i) {
         var ord = String(i + 1), vis = 0;
@@ -751,16 +812,17 @@
         sorted.forEach(function (c) {
           if (c.dataset.ord !== ord) return;
           var d = c.dataset;
-          var ok = (!term || d.search.indexOf(term) !== -1) && (!fs.value || d.sesso === fs.value) && (!ft.value || d.taglia === ft.value) && (!S.stato || d.stato === S.stato);
+          var ok = (!term || d.search.indexOf(term) !== -1) && (!fs.value || d.sesso === fs.value) && (!ft.value || d.taglia === ft.value) && (!S.stato || d.stato === S.stato) && (!assignment || d.assegnazione === assignment);
           c.hidden = !ok; if (ok) { n++; vis++; } list.appendChild(c);
         });
         hd.hidden = !vis;
         $('span', hd).textContent = vis === +hd.dataset.tot ? vis + ' paia' : vis + ' di ' + hd.dataset.tot + ' paia';
       });
-      var f = term || fs.value || ft.value || S.stato;
+      var f = term || fs.value || ft.value || S.stato || assignment;
       count.textContent = f ? n + ' di ' + cards.length + ' paia' : cards.length + ' paia';
       reset.hidden = !f; empty.hidden = n > 0;
-      filters = { q: q.value, s: fs.value, t: ft.value, so: so.value, st: S.stato };
+      assignmentFilters.forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.assegnazione === assignment); });
+      filters = { q: q.value, s: fs.value, t: ft.value, so: so.value, st: S.stato, a: S.filtroAssegnazione };
       store('lg-filters', JSON.stringify(filters));
     }
     $$('.lg-chip').forEach(function (c) {
@@ -770,10 +832,43 @@
         apply();
       });
     });
+    assignmentFilters.forEach(function (b) {
+      b.addEventListener('click', function () { S.filtroAssegnazione = b.dataset.assegnazione; apply(); });
+    });
+    list.addEventListener('change', function (e) {
+      var field = e.target;
+      if (field.matches('.lg-assignment-control select')) assegnaDaGriglia(field);
+    });
     [q, fs, ft, so].forEach(function (el) { el.addEventListener('input', apply); });
-    reset.addEventListener('click', function () { q.value = ''; fs.value = ''; ft.value = ''; S.stato = ''; $$('.lg-chip').forEach(function (x) { x.classList.toggle('on', x.dataset.stato === ''); }); apply(); });
+    reset.addEventListener('click', function () { q.value = ''; fs.value = ''; ft.value = ''; S.stato = ''; S.filtroAssegnazione = ''; $$('.lg-chip').forEach(function (x) { x.classList.toggle('on', x.dataset.stato === ''); }); apply(); });
     $('#csv').addEventListener('click', function () { exportCSV(cards.filter(function (c) { return !c.hidden; }).map(function (c) { return c.dataset.id; })); });
     apply();
+  }
+
+  function assegnaDaGriglia(field) {
+    var id = field.closest('.lg-card').dataset.id, value = field.value;
+    if (S.assegnazioniInCorso.has(id)) return;
+    var restoreFocus = document.activeElement === field;
+    S.assegnazioniInCorso.set(id, value);
+    field.disabled = true;
+    field.setAttribute('aria-busy', 'true');
+    S.be.assegnaPaio(id, value).then(function () {
+      S.be.notify({ id: id });
+      toast('Assegnazione aggiornata per ' + id);
+    }).catch(function (e) {
+      toast('Assegnazione non salvata: ' + (e.message || e), true);
+    }).then(function () {
+      return refresh();
+    }).then(function () {
+      S.assegnazioniInCorso.delete(id);
+      var card = $$('.lg-card', root).find(function (c) { return c.dataset.id === id; });
+      var select = card && $('.lg-assignment-control select', card);
+      if (!select) return;
+      select.value = card.dataset.assegnazione;
+      select.disabled = false;
+      select.removeAttribute('aria-busy');
+      if (restoreFocus && !card.hidden && document.activeElement === document.body) select.focus({ preventScroll: true });
+    });
   }
 
   function exportCSV(ids) {
