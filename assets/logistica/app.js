@@ -25,6 +25,9 @@
   var ORDER = STATI.map(function (s) { return s.key; });
   LABEL.tenuta = 'Tenuta';
   var ORDER_ALL = ORDER.concat(['tenuta']);
+  var SPEDIZIONE = 'Spedizione';
+  var A_MANO = 'A mano';
+  var QUOTA_BENNY = 7;
 
   var ASSEGNAZIONI = [
     { key: 'nessuno', label: 'Nessuno', filtro: 'Non assegnate' },
@@ -67,6 +70,14 @@
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
 
   /* ---------------- calcoli ---------------- */
+  function labelStato(stato, modalita) {
+    return stato === 'spedito' && modalita === A_MANO ? 'Consegnato a mano' : LABEL[stato] || stato;
+  }
+
+  function campoDataStato(stato, modalita) {
+    return stato === 'spedito' && modalita === A_MANO ? 'data_consegna' : (STATI[ORDER.indexOf(stato)] || {}).campo;
+  }
+
   function calc(p, all, imp) {
     var acq = (imp && imp.acquisto) || {};
     var n = Math.max(1, all.length);
@@ -75,9 +86,12 @@
     var venduta = ['venduto', 'spedito', 'concluso'].indexOf(p.stato) !== -1;
     var vendita = num(p.vendita), sped = num(p.costo_spedizione), comm = num(p.commissioni);
     var netto = vendita - sped - comm;
+    var spedita = p.stato === 'spedito' || (p.stato === 'concluso' &&
+      (p.modalita_consegna === SPEDIZIONE || p.data_spedizione || p.tracking));
+    var quotaBenny = spedita && p.modalita_consegna !== A_MANO ? QUOTA_BENNY : 0;
     return {
       quota: quota, costo: costo, venduta: venduta, vendita: vendita, spedVendita: sped, commissioni: comm,
-      netto: netto, margine: netto - costo,
+      netto: netto, quotaBenny: quotaBenny, margine: netto - costo - quotaBenny,
       incassato: venduta && (!!p.pagamento_ricevuto || p.stato === 'concluso'),
       sconto: p.listino ? 100 * (1 - num(p.pagato) / num(p.listino)) : 0
     };
@@ -302,7 +316,7 @@
   }
 
   function etichettaStato(p) {
-    return p.stato === 'tenuta' ? 'Tenuta · ' + nomeDi(p.tenuta_da).split(' ')[0] : (LABEL[p.stato] || p.stato);
+    return p.stato === 'tenuta' ? 'Tenuta · ' + nomeDi(p.tenuta_da).split(' ')[0] : labelStato(p.stato, p.modalita_consegna);
   }
   // costo reale dei paia tenuti da ciascun socio
   function paiaTenute(paia, imp) {
@@ -462,7 +476,7 @@
      ===================================================================== */
   var CAMPI = {
     stato: 'Stato', vendita: 'Prezzo di vendita', canale: 'Dove venduta', data_vendita: 'Data vendita',
-    data_spedizione: 'Data spedizione', data_conclusione: 'Data chiusura', note: 'Note', nome: 'Modello',
+    data_spedizione: 'Data spedizione', data_consegna: 'Data consegna', modalita_consegna: 'Modalità di consegna', data_conclusione: 'Data chiusura', note: 'Note', nome: 'Modello',
     codice: 'Codice', sesso: 'Uomo/Donna', taglia: 'Taglia', listino: 'Listino', pagato: 'Pagato',
     condizione: 'Condizione', posizione: 'Dove si trova', pagamento_ricevuto: 'Pagamento ricevuto',
     data_pagamento: 'Data pagamento', commissioni: 'Commissioni', acquirente: 'Acquirente',
@@ -697,12 +711,20 @@
 
   function renderList() {
     var paia = S.paia, imp = S.imp;
-    var tot = { costo: 0, listino: 0, incassato: 0, daInc: 0, margine: 0, magListino: 0, vendute: 0 };
+    var tot = { costo: 0, listino: 0, incassato: 0, daInc: 0, margine: 0, magListino: 0, vendute: 0, quotaBenny: 0, quotaBennyIncassata: 0 };
     var count = {}, taglie = {}, assegnati = { andrea: 0, benny: 0, entrambi: 0, nessuno: 0 };
     paia.forEach(function (p) {
       var c = calc(p, paia, imp);
       tot.costo += c.costo; tot.listino += num(p.listino);
-      if (c.venduta) { tot.vendute++; tot.margine += c.margine; if (c.incassato) tot.incassato += c.netto; else tot.daInc += c.netto; }
+      if (c.venduta) {
+        tot.vendute++;
+        tot.margine += c.margine;
+        tot.quotaBenny += c.quotaBenny;
+        if (c.incassato) {
+          tot.incassato += c.netto;
+          tot.quotaBennyIncassata += c.quotaBenny;
+        } else tot.daInc += c.netto;
+      }
       else if (p.stato !== 'tenuta') tot.magListino += num(p.listino);
       count[p.stato] = (count[p.stato] || 0) + 1;
       taglie[p.taglia] = 1;
@@ -720,12 +742,13 @@
       kpi('Da vendere', (paia.length - tot.vendute - keep.tot) + ' <em>paia</em>', 'Valore di listino ' + eur(tot.magListino) + (keep.tot ? ' · ' + keep.tot + ' tenute dai soci' : '')) +
       kpi('Incassato', eur(tot.incassato), tot.daInc > 0 ? 'Ancora da incassare ' + eur(tot.daInc) : (tot.vendute === 1 ? '1 paio venduto' : tot.vendute + ' paia vendute')) +
       '<div class="lg-kpi"><span class="lg-kpi-l">Guadagno netto</span><b class="' + (tot.margine < 0 ? 'neg' : tot.margine > 0 ? 'pos' : '') + '">' + eur(tot.margine) + '</b>' +
-      '<div class="lg-bar"><i style="width:' + Math.min(100, recupero) + '%"></i></div><small>Recuperato ' + pct(recupero) + " dell'investimento</small></div>" +
+      '<div class="lg-bar"><i style="width:' + Math.min(100, recupero) + '%"></i></div><small>Recuperato ' + pct(recupero) + " dell'investimento</small>" +
+      '<small>Quota maturata da Benny · ' + eur(tot.quotaBenny) + '</small></div>' +
       '</section>';
 
     h += '<nav class="lg-pipe" aria-label="Filtra per stato"><button type="button" class="lg-chip' + (S.stato ? '' : ' on') + '" data-stato=""><span class="lg-chip-n">' + paia.length + '</span><span class="lg-chip-l">Tutte</span></button>';
     STATI.forEach(function (s) {
-      h += '<button type="button" class="lg-chip s-' + s.key + (S.stato === s.key ? ' on' : '') + '" data-stato="' + s.key + '" title="' + esc(s.desc) + '"><span class="lg-chip-n">' + (count[s.key] || 0) + '</span><span class="lg-chip-l"><i class="lg-dot"></i>' + s.label + '</span></button>';
+      h += '<button type="button" class="lg-chip s-' + s.key + (S.stato === s.key ? ' on' : '') + '" data-stato="' + s.key + '" title="' + esc(s.key === 'spedito' ? 'Spedito o consegnato a mano' : s.desc) + '"><span class="lg-chip-n">' + (count[s.key] || 0) + '</span><span class="lg-chip-l"><i class="lg-dot"></i>' + (s.key === 'spedito' ? 'Spedito / a mano' : s.label) + '</span></button>';
     });
     h += '<button type="button" class="lg-chip s-tenuta' + (S.stato === 'tenuta' ? ' on' : '') + '" data-stato="tenuta" title="Paia tenute dai soci"><span class="lg-chip-n">' + (count.tenuta || 0) + '</span><span class="lg-chip-l"><i class="lg-dot"></i>Tenute</span></button>';
     h += '</nav>';
@@ -771,11 +794,14 @@
     });
     h += '</section><p id="empty" class="lg-emptyres" hidden>Nessun paio corrisponde ai filtri.</p>';
 
-    h += bilancioHTML(paia, imp, tot.incassato);
+    var quotaBennySimulata = QUOTA_BENNY * paia.filter(function (p) {
+      return p.stato !== 'tenuta' && p.modalita_consegna !== A_MANO;
+    }).length;
+    h += bilancioHTML(paia, imp, tot.incassato, tot.quotaBennyIncassata);
     root.innerHTML = h;
     bindTopbar();
     bindList();
-    bindBilancio(paia.length - keep.tot, imp, keep);
+    bindBilancio(paia.length - keep.tot, imp, keep, quotaBennySimulata);
   }
 
   function kpi(l, v, s) { return '<div class="lg-kpi"><span class="lg-kpi-l">' + l + '</span><b>' + v + '</b><small>' + s + '</small></div>'; }
@@ -872,12 +898,12 @@
   }
 
   function exportCSV(ids) {
-    var cols = ['id', 'codice', 'nome', 'sesso', 'taglia', 'listino', 'pagato', 'costo_reale', 'stato', 'vendita', 'commissioni', 'costo_spedizione', 'margine', 'canale', 'acquirente', 'contatto', 'metodo_pagamento', 'pagamento_ricevuto', 'data_vendita', 'data_spedizione', 'data_consegna', 'data_conclusione', 'corriere', 'tracking', 'posizione', 'note'];
+    var cols = ['id', 'codice', 'nome', 'sesso', 'taglia', 'listino', 'pagato', 'costo_reale', 'stato', 'vendita', 'commissioni', 'costo_spedizione', 'margine', 'canale', 'acquirente', 'contatto', 'metodo_pagamento', 'pagamento_ricevuto', 'data_vendita', 'data_spedizione', 'data_consegna', 'data_conclusione', 'corriere', 'tracking', 'posizione', 'note', 'modalita_consegna', 'quota_benny'];
     var lines = [cols.join(';')];
     ids.forEach(function (id) {
       var p = byId(id), c = calc(p, S.paia, S.imp);
       var row = cols.map(function (k) {
-        var v = k === 'costo_reale' ? n2(c.costo) : k === 'margine' ? (c.venduta ? n2(c.margine) : '') : p[k];
+        var v = k === 'costo_reale' ? n2(c.costo) : k === 'margine' ? (c.venduta ? n2(c.margine) : '') : k === 'quota_benny' ? (c.venduta ? n2(c.quotaBenny) : '') : p[k];
         if (v === true) v = 'sì'; if (v === false || v == null) v = '';
         v = String(v).replace(/"/g, '""');
         return /[;"\n]/.test(v) ? '"' + v + '"' : v;
@@ -892,17 +918,17 @@
   /* ---------------- Bilancio ---------------- */
   // Regole: fee% a Gianluigi solo sulle vendite esterne; i paia tenuti dai soci valgono il loro costo reale
   // (Andrea e Gianluigi lo versano, per Benedetto è capitale rientrato in scarpe); poi utile 50/50.
-  function ripartisci(incassato, feeP, cap, keep) {
+  function ripartisci(incassato, feeP, cap, keep, quotaBenny) {
     keep = keep || { andrea: 0, benedetto: 0, gianluigi: 0 };
     var f = feeP / 100, fee = incassato * f;
     var versati = (keep.andrea || 0) + (keep.gianluigi || 0);
     var capCash = Math.max(0, cap - (keep.benedetto || 0));
-    var dopo = incassato - fee + versati;
+    var dopo = Math.max(0, incassato - fee + versati - quotaBenny);
     var rimb = Math.min(dopo, capCash), utile = Math.max(0, dopo - capCash), half = utile / 2;
-    var be = Math.max(0, capCash - versati) / (1 - f);
+    var be = Math.max(0, capCash + quotaBenny - versati) / (1 - f);
     return {
       incassato: incassato, fee: fee, rimb: rimb, utile: utile, half: half, keep: keep, versati: versati,
-      andrea: half - (keep.andrea || 0), benny: rimb + half, gianluigi: fee - (keep.gianluigi || 0),
+      andrea: half - (keep.andrea || 0), benny: quotaBenny + rimb + half, quotaBenny: quotaBenny, gianluigi: fee - (keep.gianluigi || 0),
       bennyScarpe: keep.benedetto || 0,
       breakEven: be, mancano: Math.max(0, be - incassato),
       pctCap: cap ? Math.min(100, 100 * (rimb + (keep.benedetto || 0)) / cap) : 0, raggiunto: dopo >= capCash
@@ -937,33 +963,33 @@
       // Totali
       '<div class="lg-tot3">' +
       '  <div class="a"><span>' + A + '</span><b>' + netto(r.andrea) + '</b><small>' + (k.andrea ? eur(r.half) + ' utile − ' + eur(k.andrea) + ' per ' + paiaTxt(n.andrea) + ' tenut' + (n.andrea === 1 ? 'o' : 'i') : '50% dell\'utile') + '</small></div>' +
-      '  <div class="b"><span>' + B + '</span><b>' + eur(r.benny) + '</b><small>' + eur(r.rimb) + ' capitale + ' + eur(r.half) + ' utile' + (k.benedetto ? ' · + ' + paiaTxt(n.benedetto) + ' in scarpe (' + eur(k.benedetto) + ')' : '') + '</small></div>' +
+      '  <div class="b"><span>' + B + '</span><b>' + eur(r.benny) + '</b><small>' + eur(r.rimb) + ' capitale + ' + eur(r.half) + ' utile + ' + eur(r.quotaBenny) + ' quota spedizioni' + (k.benedetto ? ' · + ' + paiaTxt(n.benedetto) + ' in scarpe (' + eur(k.benedetto) + ')' : '') + '</small></div>' +
       '  <div class="g"><span>' + G + '</span><b>' + netto(r.gianluigi) + '</b><small>' + feeP + '% di ' + eur(r.incassato) + (k.gianluigi ? ' − ' + eur(k.gianluigi) + ' per ' + paiaTxt(n.gianluigi) + ' tenut' + (n.gianluigi === 1 ? 'o' : 'i') : '') + '</small></div>' +
       '</div>';
   }
 
-  function bilancioHTML(paia, imp, incassato) {
+  function bilancioHTML(paia, imp, incassato, quotaBenny) {
     var b = imp.bilancio || { fee_percentuale: 5, soci: {} }, so = b.soci || {};
     var feeP = num(b.fee_percentuale), cap = num((imp.acquisto || {}).totale);
     var keep = paiaTenute(paia, imp), vendibili = paia.length - keep.tot;
-    var r = ripartisci(incassato, feeP, cap, keep);
+    var r = ripartisci(incassato, feeP, cap, keep, quotaBenny);
     return '<section class="lg-section lg-bil2">' +
-      '<header class="lg-bil2-h"><h2>Bilancio</h2><p class="lg-sub">Incassato dalle vendite: <b>' + eur(incassato) + '</b>. Si aggiorna da solo.</p></header>' +
+      '<header class="lg-bil2-h"><h2>Bilancio</h2><p class="lg-sub">Incassato dalle vendite: <b>' + eur(incassato) + '</b>. Quota Benny sulle vendite incassate: <b>' + eur(quotaBenny) + '</b>.</p></header>' +
       '<div class="lg-bil2-now">' + bilancioVista(r, so, cap, feeP, 'now-') + '</div>' +
       '<div class="lg-sim2"><div class="lg-sim2-h"><h3>Simulazione</h3><label>Se vendo le ' + vendibili + ' paia non tenute a una media di ' +
       '<span class="lg-eur"><span>€</span><input id="sim-p" type="number" min="0" step="10" value="' + esc(store('lg-sim') || 200) + '" inputmode="numeric" aria-label="Prezzo medio a paio"></span> a paio' +
       ' <span class="lg-sim2-tot">= <b id="sim-tot"></b> incassati</span></label></div>' +
-      '<div id="sim-box">' + bilancioVista(r, so, cap, feeP, 'sim-') + '</div></div>' +
+      '<p class="lg-sub">La simulazione ipotizza la spedizione per le paia senza modalità di consegna.</p><div id="sim-box">' + bilancioVista(r, so, cap, feeP, 'sim-') + '</div></div>' +
       '</section>';
   }
 
-  function bindBilancio(n, imp, keep) {
+  function bindBilancio(n, imp, keep, quotaBenny) {
     var inp = $('#sim-p'), box = $('#sim-box'); if (!inp || !box) return;
-    var b = imp.bilancio || {}, so = b.soci || {}, feeP = num(b.fee_percentuale), cap = num((imp.acquisto || {}).totale);
+    var b = imp.bilancio || { fee_percentuale: 5 }, so = b.soci || {}, feeP = num(b.fee_percentuale), cap = num((imp.acquisto || {}).totale);
     function calcSim() {
       var tot = n * Math.max(0, num(inp.value));
       $('#sim-tot').textContent = eur(tot);
-      box.innerHTML = bilancioVista(ripartisci(tot, feeP, cap, keep), so, cap, feeP, 'sim-');
+      box.innerHTML = bilancioVista(ripartisci(tot, feeP, cap, keep, quotaBenny), so, cap, feeP, 'sim-');
       store('lg-sim', inp.value);
     }
     inp.addEventListener('input', calcSim); calcSim();
@@ -990,8 +1016,12 @@
       file: 'lo screenshot della vendita'
     },
     spedito: {
-      quando: 'Quando la scarpa è partita.',
-      campi: [['data_spedizione', 'Data di spedizione', 'date', { def: 'oggi' }]],
+      quando: 'Quando hai spedito la scarpa o l’hai consegnata a mano.',
+      campi: [
+        ['modalita_consegna', 'Modalità di consegna', 'select', { options: [SPEDIZIONE, A_MANO] }],
+        ['data_spedizione', 'Data di spedizione', 'date', { def: 'oggi', sped: true }],
+        ['data_consegna', 'Data di consegna a mano', 'date', { def: 'oggi', mano: true }]
+      ],
       file: 'eventuali documenti di spedizione'
     },
     concluso: {
@@ -1006,10 +1036,10 @@
     var v = p[name];
     if ((v == null || v === '') && prefill && o.def === 'oggi') v = oggi();
     if (v == null) v = '';
-    var id = 'f-' + name, cls = 'lg-f' + (o.sped ? ' sped' : '') + (o.req ? ' req' : '');
+    var id = 'f-' + name, cls = 'lg-f' + (o.sped ? ' sped' : '') + (o.mano ? ' mano' : '') + (o.req ? ' req' : '');
     if (type === 'checkbox') return '<label class="lg-f lg-f-check' + (o.req ? ' req' : '') + '"><input type="checkbox" id="' + id + '" name="' + name + '"' + (v ? ' checked' : '') + '><span>' + label + '</span></label>';
     var input;
-    if (type === 'select') input = '<select id="' + id + '" name="' + name + '">' + o.options.map(function (x) { return '<option' + (x === v ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join('') + '</select>';
+    if (type === 'select') input = '<select id="' + id + '" name="' + name + '">' + o.options.map(function (x) { return '<option value="' + esc(x) + '"' + (x === v ? ' selected' : '') + '>' + esc(x === A_MANO ? 'Consegna a mano' : x) + '</option>'; }).join('') + '</select>';
     else input = '<input id="' + id + '" name="' + name + '" type="' + type + '" value="' + esc(v) + '"' + (o.list ? ' list="' + o.list + '"' : '') + (type === 'number' ? ' step="0.01" min="0" inputmode="decimal"' : '') + (o.ph ? ' placeholder="' + esc(o.ph) + '"' : '') + '>';
     return '<label class="' + cls + '" for="' + id + '"><span>' + label + (o.req ? ' <i>*</i>' : '') + '</span>' + input + '</label>';
   }
@@ -1041,7 +1071,11 @@
   function riepilogoPasso(key, p, c) {
     var r = '';
     if (key === 'venduto') r = kv('Prezzo', p.vendita ? '<b>' + eur(p.vendita) + '</b>' : '') + kv('Dove', esc(p.canale || '')) + kv('Data', dataIt(p.data_vendita));
-    else if (key === 'spedito') r = kv('Data', dataIt(p.data_spedizione));
+    else if (key === 'spedito') {
+      var modalita = p.modalita_consegna === A_MANO ? 'Consegna a mano' : c.quotaBenny ? SPEDIZIONE : 'Da indicare';
+      r = kv('Modalità', modalita) +
+        kv('Data', dataIt(p[campoDataStato(key, p.modalita_consegna)])) + kv('Quota Benny', eur(c.quotaBenny));
+    }
     else if (key === 'concluso') r = kv('Data', dataIt(p.data_conclusione));
     return r ? '<dl class="lg-kv sm">' + r + '</dl>' : '<p class="lg-empty">Nessun dato inserito.</p>';
   }
@@ -1080,15 +1114,16 @@
     // Avanzamento
     h += '<ol class="lg-steps four">';
     STATI.forEach(function (s, i) {
-      var date = s.key === 'disponibile' ? acq.data : p[s.campo];
-      h += '<li class="s-' + s.key + ' ' + (i < cur ? 'done' : i === cur ? 'now' : '') + '"><button type="button" class="lg-step" data-stato="' + s.key + '" title="Imposta stato: ' + s.label + '"><i>' + (i < cur ? '✓' : i + 1) + '</i><b>' + s.label + '</b><small>' + (date && i <= cur ? dataIt(date) : '&nbsp;') + '</small></button></li>';
+      var date = s.key === 'disponibile' ? acq.data : p[campoDataStato(s.key, p.modalita_consegna)];
+      var label = labelStato(s.key, p.modalita_consegna);
+      h += '<li class="s-' + s.key + ' ' + (i < cur ? 'done' : i === cur ? 'now' : '') + '"><button type="button" class="lg-step" data-stato="' + s.key + '" title="Imposta stato: ' + label + '"><i>' + (i < cur ? '✓' : i + 1) + '</i><b>' + label + '</b><small>' + (date && i <= cur ? dataIt(date) : '&nbsp;') + '</small></button></li>';
     });
     h += '</ol>';
 
     // Prossimo passo
     if (nextKey) {
       var P = PASSI[nextKey];
-      h += '<section class="lg-next s-' + nextKey + '"><div class="lg-next-h"><div class="lg-next-top"><span class="lg-next-tag">Prossimo passo</span>' + (cur > 0 ? '<button type="button" class="lg-back-step" data-back="' + STATI[cur - 1].key + '">↩ Torna a ' + STATI[cur - 1].label.toLowerCase() + '</button>' : '') + '</div><h2>' + (cur + 2) + '. ' + LABEL[nextKey] + '</h2>' +
+      h += '<section class="lg-next s-' + nextKey + '"><div class="lg-next-h"><div class="lg-next-top"><span class="lg-next-tag">Prossimo passo</span>' + (cur > 0 ? '<button type="button" class="lg-back-step" data-back="' + STATI[cur - 1].key + '">↩ Torna a ' + STATI[cur - 1].label.toLowerCase() + '</button>' : '') + '</div><h2>' + (cur + 2) + '. ' + (nextKey === 'spedito' ? 'Spedizione o consegna a mano' : LABEL[nextKey]) + '</h2>' +
         '<p>' + esc(P.quando) + ' Compila i campi e premi il pulsante.</p></div>' + formPasso(nextKey, p, 'avanza') +
         (nextKey === 'venduto' ? '<details class="lg-ad"><summary>Testo per l\'annuncio</summary><textarea id="ad" rows="5">Golden Goose – ' + esc(p.nome) + '\nTaglia ' + esc(p.taglia) + ' EU (' + esc(p.sesso) + ')\nNuove, mai indossate, con scatola originale.\nCodice articolo: ' + esc(p.codice) + '\nPrezzo di listino: ' + eur(p.listino) + '</textarea><button type="button" class="lg-btn" id="copy-ad">Copia testo</button></details>' : '') +
         '</section>';
@@ -1109,7 +1144,7 @@
     if (fatti.length) {
       h += '<section class="lg-done"><h3>Passi completati</h3>';
       fatti.forEach(function (s, i) {
-        h += '<div class="lg-done-i s-' + s.key + '" data-passo="' + s.key + '"><div class="lg-done-h"><span><i class="lg-dot"></i><b>' + (i + 2) + '. ' + s.label + '</b></span><button type="button" class="lg-link" data-edit="' + s.key + '">Modifica</button></div>' +
+        h += '<div class="lg-done-i s-' + s.key + '" data-passo="' + s.key + '"><div class="lg-done-h"><span><i class="lg-dot"></i><b>' + (i + 2) + '. ' + labelStato(s.key, p.modalita_consegna) + '</b></span><button type="button" class="lg-link" data-edit="' + s.key + '">Modifica</button></div>' +
           '<div class="lg-done-v">' + riepilogoPasso(s.key, p, c) + '</div><div class="lg-done-f" hidden>' + formPasso(s.key, p, 'modifica') + '</div>' +
           (s.key === 'venduto' ? '<div class="lg-stepup"><label class="lg-btn" for="att-file">📎 Aggiungi screenshot della vendita</label><span class="lg-stepup-n" data-att-count></span></div>' + blocoScreenshot() : '') + '</div>';
       });
@@ -1157,13 +1192,12 @@
   function readForm(form, p) {
     var d = clone(p);
     $$('input,select,textarea', form).forEach(function (el) {
-      if (!el.name) return;
+      if (!el.name || el.disabled) return;
       var v;
       if (el.type === 'checkbox') v = el.checked;
       else { v = el.value.trim(); if (NUMERIC.indexOf(el.name) !== -1 && v !== '') v = num(v.replace(',', '.')); }
       if (v === '' || v === false) delete d[el.name]; else d[el.name] = v;
     });
-    if (d.modalita_consegna === 'A mano') ['corriere', 'tracking', 'tracking_url', 'costo_spedizione', 'indirizzo'].forEach(function (k) { delete d[k]; });
     return d;
   }
 
@@ -1174,10 +1208,17 @@
   function setEditing(on) { S.editing = on; if (!on && S.pendingRefresh) { S.pendingRefresh = false; rerender(); } showSyncBadge(); }
 
   function bindDetail(p, prev, next) {
-    // mostra/nascondi campi di spedizione se "A mano"
     $$('select[name=modalita_consegna]').forEach(function (sel) {
       var form = sel.form;
-      function upd() { $$('.lg-f.sped', form).forEach(function (l) { l.hidden = sel.value === 'A mano'; }); }
+      function upd() {
+        var aMano = sel.value === A_MANO;
+        $$('.lg-f.sped, .lg-f.mano', form).forEach(function (l) {
+          l.hidden = l.classList.contains('mano') !== aMano;
+          $('input', l).disabled = l.hidden;
+        });
+        var avanti = $('button[type=submit].big', form);
+        if (avanti) avanti.textContent = 'Salva e segna come ' + labelStato('spedito', sel.value).toLowerCase() + ' →';
+      }
       sel.addEventListener('change', upd); upd();
     });
 
@@ -1193,13 +1234,15 @@
           var manca = PASSI[key].campi.filter(function (c) { return (c[3] || {}).req && !d[c[0]]; }).map(function (c) { return c[1]; });
           if (manca.length) { err.textContent = 'Per segnare come ' + LABEL[key].toLowerCase() + ' serve: ' + manca.join(', ') + '.'; err.hidden = false; return; }
           d.stato = key;
-          var campoData = (STATI[ORDER.indexOf(key)] || {}).campo;
+        }
+        if (cambiaStato || (!avanza && key === 'spedito')) {
+          var campoData = campoDataStato(key, d.modalita_consegna);
           if (campoData && !d[campoData]) d[campoData] = oggi();
         }
         logModifiche(p, d);
         $$('button', form).forEach(function (b) { b.disabled = true; });
         S.editing = false;
-        savePaio(d, cambiaStato ? 'Segnata come ' + LABEL[key].toLowerCase() : 'Salvato').catch(function () { $$('button', form).forEach(function (b) { b.disabled = false; }); });
+        savePaio(d, cambiaStato ? 'Stato: ' + labelStato(key, d.modalita_consegna) : 'Salvato').catch(function () { $$('button', form).forEach(function (b) { b.disabled = false; }); });
       }
       form.addEventListener('submit', function (e) { e.preventDefault(); salva(avanza); });
       var solo = $('[data-act=solo-salva]', form); if (solo) solo.onclick = function () { salva(false); };
@@ -1225,8 +1268,15 @@
       if (conferma && !confirm(msg)) return;
       var d = clone(p);
       d.stato = k;
-      if (a < da) STATI.slice(a + 1).forEach(function (st) { if (st.campo) delete d[st.campo]; });
-      else { var campoData = (STATI[a] || {}).campo; if (campoData && !d[campoData]) d[campoData] = oggi(); }
+      if (a < da) STATI.slice(a + 1).forEach(function (st) {
+        if (st.campo) delete d[st.campo];
+        if (st.key === 'spedito') delete d.data_consegna;
+      });
+      else {
+        if (k === 'spedito' && !d.modalita_consegna) d.modalita_consegna = SPEDIZIONE;
+        var campoData = campoDataStato(k, d.modalita_consegna);
+        if (campoData && !d[campoData]) d[campoData] = oggi();
+      }
       savePaio(d, a < da ? 'Riportata a ' + LABEL[k].toLowerCase() : 'Stato: ' + LABEL[k]);
     }
     $$('.lg-step').forEach(function (b) { b.onclick = function () { vaiA(b.dataset.stato, true); }; });
