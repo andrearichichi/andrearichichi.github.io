@@ -369,6 +369,13 @@
   /* =====================================================================
      Vista ospite
      ===================================================================== */
+  // Codici con la scritta GGDB/PRIVATE EDT nella foto laterale.
+  var MODELLI_PTD = new Set([
+    'GMF00101.F000639-10351',
+    'GMF00746.F007135-10735',
+    'GWF00101.F000861-10417'
+  ]);
+
   function tipoModello(nome) {
     var descrizione = String(nome || '').trim().replace(/^sneakers\s+/i, '').replace(/\s+(?:da\s+)?(?:uomo|donna)\b/i, '');
     var modello = descrizione.match(/^(Super[- ]Star|Ball\s*Star|Pure\s*Star)(?:\s+(LTD|LAB))?\b/i);
@@ -384,9 +391,10 @@
 
     if (paia.length) {
       h += '<section class="lg-cards ospite" aria-label="Foto delle scarpe">' + paia.map(function (p, i) {
+        var modello = tipoModello(p.nome) + (MODELLI_PTD.has(p.codice) ? ' · PTD' : '');
         return '<div class="lg-card s-ospite"><div class="lg-ph"><img src="' + foto(p) +
           '" alt="Paio ' + (i + 1) + ' di ' + paia.length + '" loading="lazy" width="1200" height="900"></div>' +
-          '<div class="lg-ospite-spec"><strong>' + esc(tipoModello(p.nome)) + '</strong>' +
+          '<div class="lg-ospite-spec"><strong>' + esc(modello) + '</strong>' +
           '<span>' + esc(p.sesso || 'Categoria da indicare') + ' · Taglia ' + esc(String(p.taglia || 'da indicare').replace('.', ',')) + '</span></div></div>';
       }).join('') + '</section>';
     } else {
