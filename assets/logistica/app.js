@@ -204,7 +204,9 @@
         return ensure().then(function () {
           reload();
           return {
-            paia: db.paia.map(function (p) { return { id: p.id, codice: p.codice }; })
+            paia: db.paia.map(function (p) {
+              return { id: p.id, codice: p.codice, nome: p.nome, taglia: p.taglia, sesso: p.sesso };
+            })
           };
         });
       },
@@ -367,6 +369,14 @@
   /* =====================================================================
      Vista ospite
      ===================================================================== */
+  function tipoModello(nome) {
+    var descrizione = String(nome || '').trim().replace(/^sneakers\s+/i, '').replace(/\s+(?:da\s+)?(?:uomo|donna)\b/i, '');
+    var modello = descrizione.match(/^(Super[- ]Star|Ball\s*Star|Pure\s*Star)(?:\s+(LTD|LAB))?\b/i);
+    if (!modello) return descrizione.split(/\s+(?:in|con)\s+/i)[0] || 'Modello da indicare';
+    var tipi = { superstar: 'Super-Star', ballstar: 'Ball Star', purestar: 'Purestar' };
+    return tipi[modello[1].toLowerCase().replace(/[-\s]/g, '')] + (modello[2] ? ' ' + modello[2].toUpperCase() : '');
+  }
+
   function renderOspite(v) {
     var paia = (v.paia || []).slice().sort(sortById);
     var h = '<div class="lg-topbar"><span class="lg-sync">Accesso ospite · sola lettura</span><span class="lg-topbar-r"><button type="button" class="lg-link" id="lg-logout">Esci</button></span></div>' +
@@ -375,7 +385,9 @@
     if (paia.length) {
       h += '<section class="lg-cards ospite" aria-label="Foto delle scarpe">' + paia.map(function (p, i) {
         return '<div class="lg-card s-ospite"><div class="lg-ph"><img src="' + foto(p) +
-          '" alt="Paio ' + (i + 1) + ' di ' + paia.length + '" loading="lazy" width="1200" height="900"></div></div>';
+          '" alt="Paio ' + (i + 1) + ' di ' + paia.length + '" loading="lazy" width="1200" height="900"></div>' +
+          '<div class="lg-ospite-spec"><strong>' + esc(tipoModello(p.nome)) + '</strong>' +
+          '<span>' + esc(p.sesso || 'Categoria da indicare') + ' · Taglia ' + esc(String(p.taglia || 'da indicare').replace('.', ',')) + '</span></div></div>';
       }).join('') + '</section>';
     } else {
       h += '<p class="lg-emptyres">Nessun paio disponibile nella vetrina.</p>';
