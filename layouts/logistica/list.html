@@ -12,6 +12,8 @@
 {{- if $cfg.supabaseUrl }}
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.min.js"></script>
 {{- end }}
+{{- $bilanci := resources.Get "logistica/bilanci-core.js" | resources.Minify | resources.Fingerprint }}
+<script src="{{ $bilanci.RelPermalink }}" integrity="{{ $bilanci.Data.Integrity }}"></script>
 {{- $app := resources.Get "logistica/app.js" | resources.Minify | resources.Fingerprint }}
 <script src="{{ $app.RelPermalink }}" integrity="{{ $app.Data.Integrity }}"></script>
 {{- end }}

@@ -100,6 +100,11 @@
   /* =====================================================================
      Backend
      ===================================================================== */
+  // Bilanci: tabelle create dalla migrazione supabase/migrations/20261214000000_bilanci.sql
+  var INCASSI_COLS = 'id,persona,importo_cent,data,nota,paia,creato,aggiornato';
+  var CHIUSURE_COLS = 'id,chiuso_il,chiuso_da,snapshot,annullata_il,annullata_da,motivo_annullamento';
+  function normIncasso(r) { r.importo_cent = Number(r.importo_cent); r.paia = r.paia || []; return r; }
+
   function SupabaseBackend(pass, chi) {
     var sb = window.supabase.createClient(CFG.url, CFG.key, {
       auth: { persistSession: false, autoRefreshToken: false },
@@ -155,6 +160,35 @@
       },
       saveImp: function (chiave, valore) {
         return sb.from('impostazioni').upsert({ chiave: chiave, valore: valore }).then(chk);
+      },
+      /* ---- Bilanci ---- */
+      bilanci: function () {
+        function opt(q) { return q.then(chk).catch(function (e) { return { err: e }; }); }
+        return Promise.all([
+          opt(sb.from('incassi').select(INCASSI_COLS).order('data').order('creato')),
+          opt(sb.from('bilanci_chiusure').select(CHIUSURE_COLS).order('chiuso_il'))
+        ]).then(function (res) {
+          var err = res[0].err || res[1].err;
+          return {
+            incassi: res[0].err ? [] : res[0].map(normIncasso), chiusure: res[1].err ? [] : res[1],
+            err: err ? 'Per registrare incassi e chiusure va applicata in Supabase la migrazione supabase/migrations/20261214000000_bilanci.sql (' + (err.message || err) + ')' : null
+          };
+        });
+      },
+      addIncasso: function (row) { return sb.from('incassi').insert(row).select(INCASSI_COLS).single().then(chk); },
+      updIncasso: function (id, patch) {
+        patch.aggiornato = new Date().toISOString();
+        return sb.from('incassi').update(patch).eq('id', id).select('id').then(chk)
+          .then(function (rows) { if (!rows || !rows.length) throw new Error('Incasso non trovato (eliminato da qualcun altro?)'); });
+      },
+      delIncasso: function (id) {
+        return sb.from('incassi').delete().eq('id', id).select('id').then(chk)
+          .then(function (rows) { if (!rows || !rows.length) throw new Error('Incasso non trovato (già eliminato?)'); });
+      },
+      addChiusura: function (row) { return sb.from('bilanci_chiusure').insert(row).select('id').single().then(chk); },
+      annullaChiusura: function (id, patch) {
+        return sb.from('bilanci_chiusure').update(patch).eq('id', id).is('annullata_il', null).select('id').then(chk)
+          .then(function (rows) { if (!rows || !rows.length) throw new Error('Chiusura già annullata'); });
       },
       listAllegati: function (id) {
         return sb.from('allegati').select('id,nome,tipo,dimensione,creato').eq('paio_id', id).order('creato').then(chk);
@@ -234,6 +268,51 @@
         });
       },
       saveImp: function (k, v) { return ensure().then(function () { reload(); db.imp[k] = v; persist(); }); },
+      /* ---- Bilanci (demo) ---- */
+      bilanci: function () {
+        return ensure().then(function () { reload(); return { incassi: clone(db.incassi || []), chiusure: clone(db.chiusure || []), err: null }; });
+      },
+      addIncasso: function (row) {
+        return ensure().then(function () {
+          reload();
+          var r = clone(row); r.id = 'i' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); r.creato = r.aggiornato = new Date().toISOString();
+          db.incassi = (db.incassi || []).concat([r]); persist(); return clone(r);
+        });
+      },
+      updIncasso: function (id, patch) {
+        return ensure().then(function () {
+          reload();
+          var r = (db.incassi || []).filter(function (x) { return x.id === id; })[0];
+          if (!r) throw new Error('Incasso non trovato (eliminato da qualcun altro?)');
+          Object.keys(patch).forEach(function (k) { r[k] = patch[k]; }); r.aggiornato = new Date().toISOString(); persist();
+        });
+      },
+      delIncasso: function (id) {
+        return ensure().then(function () {
+          reload();
+          var n = (db.incassi || []).length;
+          db.incassi = (db.incassi || []).filter(function (x) { return x.id !== id; });
+          if (db.incassi.length === n) throw new Error('Incasso non trovato (già eliminato?)');
+          persist();
+        });
+      },
+      addChiusura: function (row) {
+        return ensure().then(function () {
+          reload();
+          db.chiusure = db.chiusure || [];
+          if (db.chiusure.some(function (c) { return !c.annullata_il; })) throw new Error('Esiste già una chiusura valida');
+          var r = clone(row); r.id = 'c' + Date.now().toString(36); r.chiuso_il = r.chiuso_il || new Date().toISOString();
+          db.chiusure.push(r); persist(); return { id: r.id };
+        });
+      },
+      annullaChiusura: function (id, patch) {
+        return ensure().then(function () {
+          reload();
+          var c = (db.chiusure || []).filter(function (x) { return x.id === id && !x.annullata_il; })[0];
+          if (!c) throw new Error('Chiusura già annullata');
+          Object.keys(patch).forEach(function (k) { c[k] = patch[k]; }); persist();
+        });
+      },
       listAllegati: function (id) {
         return ensure().then(function () {
           reload();
@@ -273,7 +352,8 @@
   var S = {
     be: null, paia: [], imp: {}, loaded: false, lastSync: null, syncing: false,
     stato: '', editing: false, pendingRefresh: false, allegati: {}, allegatiFor: null, reg: null, chi: store('lg-chi') || '',
-    assegnazioniAttive: false, assegnazioniInCorso: new Map(), filtroAssegnazione: ''
+    assegnazioniAttive: false, assegnazioniInCorso: new Map(), filtroAssegnazione: '',
+    incassi: [], chiusure: [], bilanciErr: null, sig: '', busy: false
   };
   var filters = (function () { try { return JSON.parse(store('lg-filters') || '{}') || {}; } catch (e) { return {}; } })();
   S.stato = filters.st || '';
@@ -418,13 +498,18 @@
     if (changedId && S.allegatiFor === changedId) S.allegatiFor = null;
     if (S.syncing) { S.again = true; return S.syncP; }
     S.syncing = true;
-    S.syncP = Promise.all([S.be.load(), S.be.registro({ limit: 200 })]).then(function (res) {
-      var d = res[0]; S.reg = res[1];
+    S.syncP = Promise.all([S.be.load(), S.be.registro({ limit: 200 }), S.be.bilanci()]).then(function (res) {
+      var d = res[0], b = res[2]; S.reg = res[1];
       S.paia = d.paia.sort(sortById); S.imp = d.imp || {}; S.loaded = true; S.lastSync = new Date();
       S.assegnazioniAttive = !!d.assegnazioniAttive;
+      S.incassi = b.incassi; S.chiusure = b.chiusure; S.bilanciErr = b.err;
       updateBell();
       S.syncing = false;
-      if (S.editing) { S.pendingRefresh = true; showSyncBadge(); return; }
+      // Bilanci: se non è cambiato nulla non ridisegno (restano aperti dettagli, filtri e campi)
+      var sig = JSON.stringify([d.paia, d.imp, S.incassi, S.chiusure, S.bilanciErr]);
+      var same = sig === S.sig; S.sig = sig;
+      if (same && isBilanci() && !S.editing && !S.busy) { showSyncBadge(); return; }
+      if (S.editing || S.busy) { S.pendingRefresh = true; showSyncBadge(); return; }
       rerender();
     }).catch(function (e) {
       S.syncing = false;
@@ -541,12 +626,16 @@
   function rerender() {
     if (!S.loaded) return;
     var id = currentId();
-    if (id && byId(id)) renderDetail(byId(id)); else renderList();
+    if (isBilanci()) renderBilanci();
+    else if (id && byId(id)) renderDetail(byId(id)); else renderList();
     showSyncBadge();
   }
 
   function topbar() {
-    return '<div class="lg-topbar"><span id="lg-sync" class="lg-sync"></span>' +
+    var bil = isBilanci();
+    return '<nav class="lg-tabs" aria-label="Sezioni del gestionale"><a href="#/"' + (bil ? '' : ' aria-current="page"') + '>Inventario</a>' +
+      '<a href="#/bilanci"' + (bil ? ' aria-current="page"' : '') + '>Bilanci</a></nav>' +
+      '<div class="lg-topbar"><span id="lg-sync" class="lg-sync"></span>' +
       '<span class="lg-topbar-r"><button type="button" class="lg-help" id="lg-help" title="Guida" aria-label="Guida">?</button><button type="button" class="lg-bell" id="lg-bell" title="Attività">🔔 Attività <span id="lg-bell-n" hidden></span></button>' +
       '<button type="button" class="lg-link" id="lg-chi" title="Cambia utente">' + esc(nomeDi(S.chi).split(' ')[0]) + '</button>' +
       '<button type="button" class="lg-link" id="lg-refresh">Aggiorna</button>' +
@@ -573,7 +662,8 @@
     { s: '.lg-pipe', t: 'Filtra per stato', d: 'Tocca uno stato per vedere solo quelle paia. Tocca “Tutte” per tornare all’elenco completo.' },
     { s: '#q', t: 'Cerca', d: 'Scrivi un ID (es. GG-012), un modello o una taglia.' },
     { s: '.lg-card:not([hidden])', t: 'Apri una scarpa', d: 'Tocca la scheda per registrare vendita, spedizione e chiusura.' },
-    { s: '.lg-bil2', t: 'Bilancio', d: 'Prima Benedetto rientra del capitale (meno il 5% di Gianluigi), poi l’utile si divide a metà. Sotto trovi la simulazione.' },
+    { s: '.lg-bl-mini', t: 'Bilancio', d: 'I saldi provvisori di Andrea, Benny e Gigi. Tocca “Apri Bilanci” per incassi, compensazione, proiezione e chiusura.' },
+    { s: '.lg-tabs', t: 'Bilanci', d: 'Da qui passi tra l’inventario e la pagina Bilanci.' },
     { s: '#lg-chi', t: 'Il tuo nome', d: 'Ogni modifica è firmata con questo nome. Toccalo per cambiare utente.' },
     { s: '#lg-logout', t: 'Esci', d: 'Su un computer condiviso premi Esci quando hai finito.' }
   ];
@@ -593,6 +683,7 @@
   var guidaAttiva = null;
   function avviaGuida() {
     chiudiGuida();
+    if (isBilanci()) { location.hash = '#/'; return setTimeout(avviaGuida, 60); }
     var passi = (currentId() ? GUIDA_DETTAGLIO : GUIDA_LISTA).filter(function (g) {
       if (!g.s) return true;
       var el = $(g.s); return el && el.offsetParent !== null;
@@ -776,14 +867,10 @@
     });
     h += '</section><p id="empty" class="lg-emptyres" hidden>Nessun paio corrisponde ai filtri.</p>';
 
-    var quotaBennySimulata = QUOTA_BENNY * paia.filter(function (p) {
-      return p.stato !== 'tenuta' && p.modalita_consegna !== A_MANO;
-    }).length;
-    h += bilancioHTML(paia, imp, tot.incassato, tot.quotaBennyIncassata);
+    h += bilancioListaHTML();
     root.innerHTML = h;
     bindTopbar();
     bindList();
-    bindBilancio(paia.length - keep.tot, imp, keep, quotaBennySimulata);
   }
 
   function kpi(l, v, s) { return '<div class="lg-kpi"><span class="lg-kpi-l">' + l + '</span><b>' + v + '</b><small>' + s + '</small></div>'; }
@@ -897,84 +984,18 @@
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }
 
-  /* ---------------- Bilancio ---------------- */
-  // Regole: fee% a Gianluigi solo sulle vendite esterne; i paia tenuti dai soci valgono il loro costo reale
-  // (Andrea e Gianluigi lo versano, per Benedetto è capitale rientrato in scarpe); poi utile 50/50.
-  function ripartisci(incassato, feeP, cap, keep, quotaBenny) {
-    keep = keep || { andrea: 0, benedetto: 0, gianluigi: 0 };
-    var f = feeP / 100, fee = incassato * f;
-    var versati = (keep.andrea || 0) + (keep.gianluigi || 0);
-    var capCash = Math.max(0, cap - (keep.benedetto || 0));
-    var dopo = Math.max(0, incassato - fee + versati - quotaBenny);
-    var rimb = Math.min(dopo, capCash), utile = Math.max(0, dopo - capCash), half = utile / 2;
-    var be = Math.max(0, capCash + quotaBenny - versati) / (1 - f);
-    return {
-      incassato: incassato, fee: fee, rimb: rimb, utile: utile, half: half, keep: keep, versati: versati,
-      andrea: half - (keep.andrea || 0), benny: quotaBenny + rimb + half, quotaBenny: quotaBenny, gianluigi: fee - (keep.gianluigi || 0),
-      bennyScarpe: keep.benedetto || 0,
-      breakEven: be, mancano: Math.max(0, be - incassato),
-      pctCap: cap ? Math.min(100, 100 * (rimb + (keep.benedetto || 0)) / cap) : 0, raggiunto: dopo >= capCash
-    };
-  }
-
-  function bilancioVista(r, so, cap, feeP, prefisso) {
-    var A = esc(so.andrea || 'Socio A'), B = esc(so.benedetto || 'Socio B'), G = esc(so.gianluigi || 'Commerciale');
-    var k = r.keep, n = k.n || {};
-    var paiaTxt = function (q) { return q === 1 ? '1 paio' : q + ' paia'; };
-    var noteKeep = [];
-    if (k.benedetto) noteKeep.push(B.split(' ')[0] + ' tiene ' + paiaTxt(n.benedetto) + ': ' + eur(k.benedetto) + ' di capitale rientrano in scarpe');
-    if (r.versati) noteKeep.push('per i paia tenuti ' + [k.andrea ? A.split(' ')[0] + ' versa ' + eur(k.andrea) : '', k.gianluigi ? G.split(' ')[0] + ' versa ' + eur(k.gianluigi) : ''].filter(Boolean).join(' e '));
-    var rientrato = r.rimb + r.bennyScarpe;
-    var netto = function (v) { return v < 0 ? '<span class="neg">' + eur(v) + '</span>' : eur(v); };
-    return '' +
-      // Fase 1
-      '<div class="lg-phase ' + (r.raggiunto ? 'ok' : 'on') + '">' +
-      '  <div class="lg-phase-h"><span class="lg-phase-n">1</span><div><b>' + B + ' rientra del capitale</b><small>Le vendite (meno il ' + feeP + '% di ' + G + ') e i paia tenuti dai soci rimborsano ' + B + ' fino a ' + eur(cap) + '</small></div>' +
-      '  <span class="lg-phase-v">' + eur(rientrato) + ' <small>/ ' + eur(cap) + '</small></span></div>' +
-      '  <div class="lg-pbar"><i class="b" style="width:' + r.pctCap + '%"></i></div>' +
-      '  <p class="lg-phase-s">' + (r.raggiunto ? '✓ Break-even raggiunto: capitale interamente restituito.' : 'Mancano <b>' + eur(r.mancano) + '</b> di vendite per arrivare al break-even.') + '</p>' +
-      (noteKeep.length ? '  <p class="lg-phase-s lg-keepnote">Paia tenuti: ' + noteKeep.join(' · ') + ' (al costo reale, senza ' + feeP + '%).</p>' : '') +
-      '</div>' +
-      // Fase 2
-      '<div class="lg-phase ' + (r.raggiunto ? 'on' : 'off') + '">' +
-      '  <div class="lg-phase-h"><span class="lg-phase-n">2</span><div><b>Utile diviso a metà</b><small>Dopo il break-even ogni euro (meno il ' + feeP + '%) va metà ad Andrea e metà a ' + B + '</small></div>' +
-      '  <span class="lg-phase-v">' + eur(r.utile) + '</span></div>' +
-      '  <div class="lg-split2"><div class="a"><span>' + A + '</span><b>' + eur(r.half) + '</b></div><div class="b"><span>' + B + '</span><b>' + eur(r.half) + '</b></div></div>' +
-      '  <p class="lg-phase-s">' + (r.raggiunto ? 'In corso.' : 'Si sblocca dopo il break-even.') + '</p>' +
-      '</div>' +
-      // Totali
-      '<div class="lg-tot3">' +
-      '  <div class="a"><span>' + A + '</span><b>' + netto(r.andrea) + '</b><small>' + (k.andrea ? eur(r.half) + ' utile − ' + eur(k.andrea) + ' per ' + paiaTxt(n.andrea) + ' tenut' + (n.andrea === 1 ? 'o' : 'i') : '50% dell\'utile') + '</small></div>' +
-      '  <div class="b"><span>' + B + '</span><b>' + eur(r.benny) + '</b><small>' + eur(r.rimb) + ' capitale + ' + eur(r.half) + ' utile + ' + eur(r.quotaBenny) + ' quota spedizioni' + (k.benedetto ? ' · + ' + paiaTxt(n.benedetto) + ' in scarpe (' + eur(k.benedetto) + ')' : '') + '</small></div>' +
-      '  <div class="g"><span>' + G + '</span><b>' + netto(r.gianluigi) + '</b><small>' + feeP + '% di ' + eur(r.incassato) + (k.gianluigi ? ' − ' + eur(k.gianluigi) + ' per ' + paiaTxt(n.gianluigi) + ' tenut' + (n.gianluigi === 1 ? 'o' : 'i') : '') + '</small></div>' +
-      '</div>';
-  }
-
-  function bilancioHTML(paia, imp, incassato, quotaBenny) {
-    var b = imp.bilancio || { fee_percentuale: 5, soci: {} }, so = b.soci || {};
-    var feeP = num(b.fee_percentuale), cap = num((imp.acquisto || {}).totale);
-    var keep = paiaTenute(paia, imp), vendibili = paia.length - keep.tot;
-    var r = ripartisci(incassato, feeP, cap, keep, quotaBenny);
-    return '<section class="lg-section lg-bil2">' +
-      '<header class="lg-bil2-h"><h2>Bilancio</h2><p class="lg-sub">Incassato dalle vendite: <b>' + eur(incassato) + '</b>. Quota Benny sulle vendite incassate: <b>' + eur(quotaBenny) + '</b>.</p></header>' +
-      '<div class="lg-bil2-now">' + bilancioVista(r, so, cap, feeP, 'now-') + '</div>' +
-      '<div class="lg-sim2"><div class="lg-sim2-h"><h3>Simulazione</h3><label>Se vendo le ' + vendibili + ' paia non tenute a una media di ' +
-      '<span class="lg-eur"><span>€</span><input id="sim-p" type="number" min="0" step="10" value="' + esc(store('lg-sim') || 200) + '" inputmode="numeric" aria-label="Prezzo medio a paio"></span> a paio' +
-      ' <span class="lg-sim2-tot">= <b id="sim-tot"></b> incassati</span></label></div>' +
-      '<p class="lg-sub">La simulazione ipotizza la spedizione per le paia senza modalità di consegna.</p><div id="sim-box">' + bilancioVista(r, so, cap, feeP, 'sim-') + '</div></div>' +
-      '</section>';
-  }
-
-  function bindBilancio(n, imp, keep, quotaBenny) {
-    var inp = $('#sim-p'), box = $('#sim-box'); if (!inp || !box) return;
-    var b = imp.bilancio || { fee_percentuale: 5 }, so = b.soci || {}, feeP = num(b.fee_percentuale), cap = num((imp.acquisto || {}).totale);
-    function calcSim() {
-      var tot = n * Math.max(0, num(inp.value));
-      $('#sim-tot').textContent = eur(tot);
-      box.innerHTML = bilancioVista(ripartisci(tot, feeP, cap, keep, quotaBenny), so, cap, feeP, 'sim-');
-      store('lg-sim', inp.value);
+  /* ---------------- Bilancio (riepilogo; il dettaglio è nella pagina Bilanci) ---------------- */
+  function bilancioListaHTML() {
+    if (!BL) return '';
+    var r; try { r = BL.calcola(bilanciInput()); } catch (e) { return ''; }
+    var ch = chiusuraAttiva();
+    function voce(k, saldo, nota) {
+      return '<div class="lg-blm-p st-' + sgn(saldo) + '"><span class="lg-pc-av av-' + k + '" aria-hidden="true">' + nome(k).charAt(0) + '</span><span><b>' + nome(k) + '</b><small>' + nota + '</small></span>' +
+        '<strong>' + (saldo > 0 ? 'Riceve ' : saldo < 0 ? 'Versa ' : '') + (saldo ? fe(Math.abs(saldo)) : 'In pari') + '</strong></div>';
     }
-    inp.addEventListener('input', calcSim); calcSim();
+    return '<section class="lg-section lg-box lg-bl lg-bl-mini"><div class="lg-box-h"><h2>Bilancio</h2><a class="lg-btn primary" href="#/bilanci">Apri Bilanci →</a></div>' +
+      '<p class="lg-sub">' + (ch ? 'Bilancio chiuso: saldi definitivi.' : 'Saldi provvisori, come se le vendite finissero oggi.') + ' Profitto netto <b>' + fe(r.economia.netto) + '</b> · incassi ' + fe(r.incassi.totale) + ' su ' + fe(r.incassi.vendite) + ' di vendite.</p>' +
+      '<div class="lg-blm">' + voce('andrea', r.saldi.andrea, 'quota ' + fe(r.economia.quotaAndrea)) + voce('benny', r.saldi.benny, 'capitale, quota e spedizioni') + voce('gigi', r.saldi.gigi, pctBp(r.config.gigiBp) + ' del netto, a fine vendite') + '</div></section>';
   }
 
   /* =====================================================================
@@ -1406,6 +1427,662 @@
       }
       loadAllegati(id);
     });
+  }
+
+  /* =====================================================================
+     BILANCI (#/bilanci)
+     Tutti i calcoli stanno in bilanci-core.js (window.LgBilanci): qui solo interfaccia e salvataggi.
+     ===================================================================== */
+  var BL = window.LgBilanci || null;
+  var PDF_LIB = 'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js';
+  // Chiavi dei soci nel gestionale (tenuta_da, utente) ↔ partecipanti dei bilanci
+  var SOCIO_DI = { andrea: 'andrea', benny: 'benedetto', gigi: 'gianluigi' };
+  var BL_DI = { andrea: 'andrea', benedetto: 'benny', gianluigi: 'gigi' };
+  var scripts = {};
+  function loadScript(url) {
+    if (!scripts[url]) scripts[url] = new Promise(function (res, rej) {
+      var s = document.createElement('script'); s.src = url; s.async = true;
+      s.onload = res; s.onerror = function () { delete scripts[url]; rej(new Error('impossibile caricare ' + url.split('/npm/')[1])); };
+      document.head.appendChild(s);
+    });
+    return scripts[url];
+  }
+  function shortName(s) { s = String(s || ''); return s.length > 44 ? s.slice(0, 42) + '…' : s; }
+  function chiOpzioni(conGigi) {
+    var io = BL_DI[S.chi] || '';
+    return '<option value="">Scegli…</option>' + (conGigi ? BL.PARTECIPANTI : BL.PERSONE).map(function (k) {
+      return '<option value="' + k + '"' + (k === io ? ' selected' : '') + '>' + nome(k) + '</option>';
+    }).join('');
+  }
+  var BS = { persona: '', da: '', a: '', open: {}, prezzoMedio: null, bound: false };
+  var PAG_ST = {
+    pagata: ['ok', 'Pagata'], parziale: ['warn', 'Parziale'], da_incassare: ['warn', 'Da incassare'],
+    non_associata: ['muted', 'Nessun incasso collegato'], senza_prezzo: ['bad', 'Prezzo mancante']
+  };
+  var CONSEGNA_L = { spedita: 'Spedita', mano: 'A mano', in_attesa: 'Da consegnare', non_classificata: 'Da classificare' };
+
+  function isBilanci() { return /^#\/?bilanci\b/i.test(location.hash); }
+  function fe(c, o) { return BL.formatEuro(c, o); }
+  function nome(k) { return BL.NOMI[k] || k; }
+  function pctBp(bp) { return String(bp / 100).replace('.', ',') + '%'; }
+  function sgn(c) { return c > 0 ? 'pos' : c < 0 ? 'neg' : 'zero'; }
+  function centsIn(c) { var a = Math.abs(c || 0), d = a % 100; return (c < 0 ? '-' : '') + Math.floor(a / 100) + (d ? ',' + (d < 10 ? '0' : '') + d : ''); }
+  function fmtTs(iso) {
+    var d = new Date(iso); if (isNaN(d)) return String(iso || '');
+    return d.toLocaleDateString('it-IT') + ' alle ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+  }
+  function tip(t) { return '<button type="button" class="lg-ftip" data-tip="' + esc(t) + '" aria-label="Come si calcola">i</button>'; }
+  function chiusuraAttiva() { return S.chiusure.filter(function (c) { return !c.annullata_il; })[0] || null; }
+  function bilanciInput() { return { paia: S.paia, acquisto: S.imp.acquisto || {}, incassi: S.incassi, config: S.imp.bilanci || null }; }
+  function incassoById(id) { return S.incassi.filter(function (x) { return x.id === id; })[0] || null; }
+  function sumBy(a, f) { return a.reduce(function (s, x) { return s + f(x); }, 0); }
+  function paiaN(n) { return n + (n === 1 ? ' paio' : ' paia'); }
+
+  function renderBilanci() {
+    function fail(msg) { root.innerHTML = topbar() + '<p class="lg-ferr">' + esc(msg) + '</p>'; bindTopbar(); }
+    if (!BL) return fail('Impossibile caricare il modulo dei bilanci: ricarica la pagina.');
+    var input = bilanciInput(), r;
+    try { r = BL.calcola(input); } catch (e) { return fail('Errore nel calcolo dei bilanci: ' + (e.message || e)); }
+    var v = BL.verificaChiusura(r), ch = chiusuraAttiva(), attivi = !S.bilanciErr, lock = !!ch || !attivi;
+
+    var h = topbar() + '<div class="lg-bl">';
+    h += '<header class="lg-head lg-bl-head"><div><h1>Bilanci</h1><p class="lg-sub">Situazione economica delle vendite, ricalcolata in tempo reale da inventario e incassi registrati.</p></div>' +
+      (ch ? '<span class="lg-bl-state closed">✓ Bilancio chiuso</span>' : '<span class="lg-bl-state">Provvisorio · vendite in corso</span>') + '</header>';
+    h += '<nav class="lg-bl-jump" aria-label="Vai alla sezione">' + [['bl-sit', 'Situazione'], ['bl-saldi', 'Saldi'], ['bl-comp', 'Compensazione'], ['bl-inc', 'Incassi'], ['bl-tratt', 'Trattenute'], ['bl-proi', 'Proiezione'], ['bl-imp', 'Impostazioni'], ['bl-chiusura', 'Chiusura']]
+      .map(function (x) { return '<button type="button" data-jump="' + x[0] + '">' + x[1] + '</button>'; }).join('') + '</nav>';
+
+    if (S.bilanciErr) h += '<p class="lg-ferr">' + esc(S.bilanciErr) + '</p>';
+    if (ch) h += bannerChiusura(ch, r);
+    if (r.config.anticipiFonte === 'gestionale') {
+      h += '<p class="lg-bl-note">Capitale iniziale: uso il dato già presente nel gestionale, cioè che Benny ha anticipato l’intero acquisto (' + fe(r.config.anticipi.benny) +
+        '). Se non è così, correggilo nelle <button type="button" class="lg-link" data-jump="bl-imp">impostazioni</button>.</p>';
+    }
+    var senza = r.trattenute.filter(function (x) { return !x.trattenutaDa; });
+    if (senza.length) h += '<p class="lg-ferr">' + senza.map(function (x) { return '<a href="#/' + esc(x.id) + '">' + esc(x.id) + '</a>'; }).join(', ') + (senza.length === 1 ? ' è segnata come tenuta' : ' sono segnate come tenute') + ' senza indicare da chi: il costo non è scalato a nessuno. Correggi dalla scheda del paio.</p>';
+
+    h += kpiHTML(r) + avanzamentoHTML(r) + riconciliazioneHTML(r) + saldiHTML(r, ch) + compensazioneHTML(r, ch) + ricaviHTML(r) + dettaglioHTML(r) +
+      incassiHTML(lock) + trattenuteHTML(r, !!ch) + proiezioneHTML(r) + impostazioniHTML(r, !!ch) + chiusuraHTML(r, v, ch, attivi);
+    h += '</div>';
+    root.innerHTML = h;
+    bindTopbar();
+    bindBilanci(r, lock);
+  }
+
+  /* ---------------- KPI ---------------- */
+  function kpiB(label, value, sub, formula, cls) {
+    return '<div class="lg-kpi lg-bl-kpi"><span class="lg-kpi-l">' + label + tip(formula) + '</span><b class="' + (cls || '') + '">' + value + '</b><small>' + sub + '</small></div>';
+  }
+  function kpiHTML(r) {
+    var e = r.economia, c = r.conteggi, ri = r.incassi, cfg = r.config, acq = S.imp.acquisto || {};
+    var recSub = ri.stato === 'verde' ? 'Incassi e vendite corrispondono' : ri.stato === 'arancione' ? 'Incassi ancora mancanti' : 'Incassi oltre le vendite';
+    return '<section id="bl-sit" class="lg-bl-sec"><h2 class="lg-bl-h2">Situazione attuale <span class="lg-bl-tag eff">Dati effettivi</span></h2><div class="lg-bl-kpis">' +
+      kpiB('Incassi effettivi', fe(ri.totale), 'Andrea ' + fe(ri.perPersona.andrea) + ' · Benny ' + fe(ri.perPersona.benny), 'Somma degli incassi registrati a mano in questa pagina, da chiunque li abbia ricevuti.') +
+      kpiB('Ricavi registrati', fe(e.ricavi), paiaN(c.vendute) + ' vendute nell’inventario', 'Somma dei prezzi di vendita delle paia vendute, spedite o concluse nell’inventario. Le scarpe trattenute non sono vendite.') +
+      kpiB('Costo di acquisto', fe(e.costoTotale), 'Delle sole vendute: ' + fe(e.costoVenduto), 'Per ogni paio: prezzo pagato + quota della spedizione d’acquisto (' + fe(BL.toCents(acq.spedizione)) + ' divisa al centesimo su ' + paiaN(c.totale) + ').') +
+      kpiB('Profitto lordo', fe(e.lordo), 'Ricavi − costo delle vendute', 'Ricavi registrati − costo di acquisto delle sole paia vendute.', sgn(e.lordo)) +
+      kpiB('Compenso spedizioni Benny', fe(e.compensoSpedizioni), c.spedite + ' spedite × ' + fe(cfg.compensoSpedizione) + ' · ' + c.mano + ' a mano', 'Paia vendute e spedite × ' + fe(cfg.compensoSpedizione) + '. Le consegne a mano e le vendite non ancora consegnate non danno compenso.') +
+      kpiB('Profitto netto', fe(e.netto), 'Lordo − compenso spedizioni', 'Profitto lordo − compenso spedizioni di Benny.', sgn(e.netto)) +
+      kpiB('Quota Gigi', fe(e.gigi), pctBp(cfg.gigiBp) + ' del profitto netto', 'max(0, profitto netto) × ' + pctBp(cfg.gigiBp) + ', arrotondato al centesimo. Mai negativa; pagata solo a fine vendite.') +
+      kpiB('Distribuibile Andrea + Benny', fe(e.distribuibile), pctBp(cfg.quotaAndreaBp) + ' / ' + pctBp(cfg.quotaBennyBp) + ': ' + fe(e.quotaAndrea) + ' + ' + fe(e.quotaBenny), 'Profitto netto − quota Gigi, diviso tra Andrea e Benny. Se è negativo, la perdita si divide nello stesso modo.', sgn(e.distribuibile)) +
+      kpiB('Da vendere (al costo)', fe(e.magazzinoCosto), paiaN(c.disponibili) + ' · listino ' + fe(e.magazzinoListino), 'Costo di acquisto delle paia né vendute né trattenute: capitale ancora fermo in magazzino.') +
+      kpiB('Incassi − vendite', fe(ri.differenza, { segno: true }), recSub, 'Incassi effettivi − ricavi registrati. Zero: tutto incassato. Negativo: mancano incassi. Positivo: incassi in più.', ri.stato === 'verde' ? 'pos' : ri.stato === 'arancione' ? 'warn' : 'neg') +
+      '</div></section>';
+  }
+
+  /* ---------------- grafici (barra segmentata: un intero diviso in parti) ---------------- */
+  function segBar(label, parts, fmt) {
+    var tot = sumBy(parts, function (p) { return p.v; }) || 1;
+    var vis = parts.filter(function (p) { return p.v > 0; });
+    return '<div class="lg-seg" role="img" aria-label="' + esc(label + ': ' + parts.map(function (p) { return p.l + ' ' + fmt(p.v); }).join(', ')) + '">' +
+      vis.map(function (p) {
+        var sh = Math.round(100 * p.v / tot);
+        return '<span class="lg-seg-p ' + p.c + '" style="flex-grow:' + p.v + '" tabindex="0" data-tip="' + esc(p.l + ': ' + fmt(p.v) + ' (' + sh + '%)') + '">' + (sh >= 12 ? '<b>' + sh + '%</b>' : '') + '</span>';
+      }).join('') + '</div>' +
+      '<ul class="lg-seg-leg">' + parts.map(function (p) { return '<li><i class="' + p.c + '"></i>' + esc(p.l) + ' <b>' + fmt(p.v) + '</b></li>'; }).join('') + '</ul>';
+  }
+  function avanzamentoHTML(r) {
+    var c = r.conteggi;
+    var det = 'Vendute: ' + c.spedite + ' spedite, ' + c.mano + ' a mano' + (c.inAttesa ? ', ' + c.inAttesa + ' da consegnare' : '') + (c.nonClassificate ? ', ' + c.nonClassificate + ' da classificare' : '') +
+      '. Trattenute: Andrea ' + c.trattenuteDa.andrea + ', Benny ' + c.trattenuteDa.benny + ', Gigi ' + c.trattenuteDa.gigi + (c.trattenuteDa.nessuno ? ', ' + c.trattenuteDa.nessuno + ' senza persona' : '') + '.';
+    return '<section class="lg-box lg-bl-prog"><div class="lg-box-h"><h2>Avanzamento delle vendite' + tip('Completamento = (paia vendute + paia trattenute) ÷ totale paia.') + '</h2><b class="lg-bl-pct">' + Math.round(r.completamento * 100) + '% completato</b></div>' +
+      segBar('Avanzamento', [{ l: 'Vendute', v: c.vendute, c: 's1' }, { l: 'Trattenute', v: c.trattenute, c: 's2' }, { l: 'Ancora disponibili', v: c.disponibili, c: 'rest' }], paiaN) +
+      '<p class="lg-bl-small">' + det + '</p></section>';
+  }
+  function ricaviHTML(r) {
+    var e = r.economia, c = r.config;
+    var h = '<section class="lg-box"><h2>Dove vanno i ricavi registrati' + tip('Ripartizione dei ricavi delle paia vendute secondo l’ordine di calcolo: costo, compenso spedizioni, Gigi, quote di Andrea e Benny.') + '</h2>';
+    if (e.ricavi <= 0) return h + '<p class="lg-empty">Ancora nessuna vendita registrata.</p></section>';
+    if (e.netto < 0) return h + '<p class="lg-bl-small">I ricavi (' + fe(e.ricavi) + ') non coprono il costo delle vendute (' + fe(e.costoVenduto) + ') e il compenso spedizioni (' + fe(e.compensoSpedizioni) + '): la perdita di ' + fe(-e.distribuibile) + ' si divide tra Andrea e Benny, Gigi non riceve nulla.</p></section>';
+    return h + segBar('Ripartizione dei ricavi', [
+      { l: 'Costo delle vendute', v: e.costoVenduto, c: 's1' }, { l: 'Compenso spedizioni Benny', v: e.compensoSpedizioni, c: 's2' },
+      { l: 'Gigi (' + pctBp(c.gigiBp) + ')', v: e.gigi, c: 's3' }, { l: 'Quota Andrea', v: e.quotaAndrea, c: 's4' }, { l: 'Quota Benny', v: e.quotaBenny, c: 's5' }
+    ], fe) + '</section>';
+  }
+
+  /* ---------------- riconciliazione ---------------- */
+  function riconciliazioneHTML(r) {
+    var ri = r.incassi;
+    var st = {
+      verde: ['ok', '✓', 'Gli incassi corrispondono alle vendite', 'Tutto quello che è stato venduto risulta incassato.'],
+      arancione: ['warn', '!', 'Mancano ' + fe(-ri.differenza) + ' di incassi', 'Non è per forza un errore: qualche cliente potrebbe non aver ancora pagato, oppure l’incasso non è stato ancora registrato.'],
+      rosso: ['bad', '✕', 'Gli incassi superano le vendite di ' + fe(ri.differenza), 'Controlla che non ci sia un incasso doppio o una vendita non ancora registrata nell’inventario.']
+    }[ri.stato];
+    var avv = ri.avvisi.map(function (a) {
+      var x = incassoById(a.incasso), lab = x ? fe(x.importo_cent) + ' del ' + dataIt(x.data) + ' (' + nome(x.persona) + ')' : 'un incasso';
+      return a.tipo === 'eccedente' ? '<li>L’incasso di ' + esc(lab) + ' supera di ' + fe(a.importo) + ' il residuo delle scarpe collegate.</li>'
+        : '<li>L’incasso di ' + esc(lab) + ' è collegato a ' + esc(a.paio) + ', che non risulta venduta.</li>';
+    }).join('');
+    var rows = r.vendute.map(function (x) {
+      var pp = ri.perPaio[x.id], s = PAG_ST[pp.stato], p = byId(x.id) || {};
+      return '<tr><td data-l="Paio"><a href="#/' + esc(x.id) + '"><b>' + esc(x.id) + '</b></a></td><td data-l="Modello">' + esc(x.nome) + ' · Tg ' + esc(x.taglia) + (p.acquirente ? '<small> · ' + esc(p.acquirente) + '</small>' : '') + '</td>' +
+        '<td data-l="Consegna">' + CONSEGNA_L[x.consegna] + '</td><td data-l="Prezzo" class="num">' + (x.vendita ? fe(x.vendita) : '—') + '</td><td data-l="Incassato" class="num">' + fe(pp.attribuito) + '</td>' +
+        '<td data-l="Stato"><span class="lg-bl-badge ' + s[0] + '">' + s[1] + '</span></td></tr>';
+    }).join('');
+    return '<section class="lg-box lg-rec rec-' + st[0] + '" aria-live="polite"><div class="lg-rec-top"><span class="lg-rec-ic" aria-hidden="true">' + st[1] + '</span><div><h2>' + st[2] + '</h2><p>' + st[3] + '</p></div></div>' +
+      '<dl class="lg-rec-n"><div><dt>Incassi registrati</dt><dd>' + fe(ri.totale) + '</dd></div><div><dt>Vendite registrate</dt><dd>' + fe(ri.vendite) + '</dd></div><div><dt>Differenza</dt><dd>' + fe(ri.differenza, { segno: true }) + '</dd></div></dl>' +
+      (avv ? '<ul class="lg-rec-avv">' + avv + '</ul>' : '') +
+      (r.vendute.length ? '<details class="lg-bl-det" data-k="rec"' + (BS.open.rec ? ' open' : '') + '><summary>Pagamento per scarpa (' + paiaN(r.vendute.length) + ' vendute)</summary>' +
+        '<p class="lg-bl-small">Una scarpa risulta pagata solo se un incasso la indica. ' + (ri.nonAssociato ? fe(ri.nonAssociato) + ' di incassi non sono collegati a scarpe specifiche.' : '') + '</p>' +
+        '<div class="lg-bl-tw"><table class="lg-bl-t"><thead><tr><th>Paio</th><th>Modello</th><th>Consegna</th><th class="num">Prezzo</th><th class="num">Incassato</th><th>Stato</th></tr></thead><tbody>' + rows + '</tbody></table></div></details>' : '') +
+      '</section>';
+  }
+
+  /* ---------------- saldi individuali ---------------- */
+  function rigaS(l, v, formula, cls) { return '<div' + (cls ? ' class="' + cls + '"' : '') + '><dt>' + l + (formula ? tip(formula) : '') + '</dt><dd>' + v + '</dd></div>'; }
+  function personaCard(k, r) {
+    var p = r.persone[k], c = r.config, n = nome(k), s = sgn(p.saldo);
+    var stato = p.saldo > 0 ? 'Da ricevere' : p.saldo < 0 ? 'Da versare' : 'In pari';
+    var bp = k === 'andrea' ? c.quotaAndreaBp : c.quotaBennyBp;
+    return '<article class="lg-pc st-' + s + '"><header><h3><span class="lg-pc-av av-' + k + '" aria-hidden="true">' + n.charAt(0) + '</span>' + n + '</h3><span class="lg-pc-st">' + stato + '</span></header>' +
+      '<div class="lg-pc-big">' + (p.saldo ? fe(Math.abs(p.saldo)) : fe(0)) + '</div><dl class="lg-pc-rows">' +
+      rigaS('Totale incassato personalmente', fe(p.incassato), 'Somma degli incassi registrati come ricevuti da ' + n + '.') +
+      rigaS('Capitale anticipato', fe(p.anticipo), 'Dalle impostazioni dei bilanci' + (c.anticipiFonte === 'gestionale' ? ' (dato del gestionale: acquisto anticipato da Benny).' : '.')) +
+      rigaS('Capitale da recuperare', fe(p.capitale) + (p.capitaleInMagazzino ? '<small>+ ' + fe(p.capitaleInMagazzino) + ' ancora in magazzino</small>' : ''), 'Capitale anticipato meno la parte ancora ferma nelle paia da vendere (divisa in proporzione agli anticipi). A fine vendite coincide con l’anticipo.') +
+      rigaS('Quota di profitto (' + pctBp(bp) + ')', fe(p.quotaProfitto), 'Profitto distribuibile × ' + pctBp(bp) + '. Il centesimo di arrotondamento, se c’è, va a Benny.') +
+      rigaS('Compensi aggiuntivi', k === 'benny' ? fe(p.compensi) + '<small>' + r.conteggi.spedite + ' spedite × ' + fe(c.compensoSpedizione) + '</small>' : '<span class="lg-na">—</span>', 'Solo Benny: ' + fe(c.compensoSpedizione) + ' per ogni paio venduto e spedito.') +
+      rigaS('Valore scarpe trattenute', p.trattenute ? '−' + fe(p.trattenute) : fe(0), 'Scarpe tenute da ' + n + ', al prezzo di acquisto: valgono come denaro già ricevuto.') +
+      rigaS('Totale spettante in denaro', fe(p.spettanteDenaro), 'Capitale da recuperare + quota di profitto + compensi − scarpe trattenute.', 'tot') +
+      rigaS('Saldo attuale', '<b class="' + s + '">' + fe(p.saldo, { segno: true }) + '</b>', 'Totale spettante in denaro − incassato personalmente. Positivo: deve ricevere. Negativo: deve versare.', 'tot') +
+      '</dl></article>';
+  }
+  function saldiHTML(r, ch) {
+    var g = r.gigi.quota, gt = r.gigi.trattenute || 0, gs = r.gigi.saldo, c = r.config, sg = ch ? ch.snapshot.gigi : null;
+    var liq = sg ? (sg.saldo > 0 ? 'Liquidazione definita alla chiusura: riceve ' + fe(sg.saldo) + '.' : sg.saldo < 0 ? 'Alla chiusura deve versare ' + fe(-sg.saldo) + ' per le scarpe tenute.' : 'Alla chiusura è in pari.')
+      : (g ? 'Maturata, da liquidare solo alla chiusura del bilancio.' : 'Nessuna quota maturata finora (profitto netto non positivo).') + (gt ? ' Le scarpe che ha tenuto sono scalate dalla quota.' : '');
+    return '<section id="bl-saldi" class="lg-bl-sec"><h2 class="lg-bl-h2">Bilanci individuali' + (ch ? '' : ' <span class="lg-bl-tag">Provvisori</span>') + '</h2><div class="lg-pcs">' +
+      personaCard('andrea', r) + personaCard('benny', r) +
+      '<article class="lg-pc lg-pc-gigi st-' + sgn(gs) + '"><header><h3><span class="lg-pc-av av-gigi" aria-hidden="true">G</span>Gigi</h3><span class="lg-pc-st">' + (gs < 0 ? 'Da versare' : ch ? 'Liquidazione definita' : 'Da liquidare a fine vendite') + '</span></header>' +
+      '<div class="lg-pc-big">' + fe(Math.abs(gs)) + '</div><dl class="lg-pc-rows">' +
+      rigaS('Quota maturata (' + pctBp(c.gigiBp) + ')', fe(g), 'max(0, profitto netto ' + fe(r.economia.netto) + ') × ' + pctBp(c.gigiBp) + '.') +
+      (gt ? rigaS('Valore scarpe trattenute', '−' + fe(gt), 'Scarpe tenute da Gigi, al prezzo di acquisto: scalate dalla sua quota.') +
+        rigaS('Saldo attuale', '<b class="' + sgn(gs) + '">' + fe(gs, { segno: true }) + '</b>', 'Quota maturata − scarpe trattenute. Positivo: deve ricevere. Negativo: deve versare.', 'tot') : '') +
+      '</dl><p class="lg-bl-small">' + liq + '</p></article></div></section>';
+  }
+
+  /* ---------------- compensazione ---------------- */
+  function compensazioneHTML(r, ch) {
+    var t = ch ? ch.snapshot.trasferimenti : r.trasferimenti;
+    var tot = sumBy(t, function (x) { return x.importo; });
+    var h = '<section id="bl-comp" class="lg-box lg-bl-comp"><div class="lg-box-h"><h2>Compensazione finale' + tip('Ottimo esatto: si provano tutti i raggruppamenti possibili dei saldi per trovare il minor numero di bonifici; chi deve versare paga direttamente chi deve ricevere, quindi il totale trasferito è il minimo possibile.') + '</h2>' +
+      '<span class="lg-bl-tag' + (ch ? ' eff' : '') + '">' + (ch ? 'Definitiva' : 'Provvisoria') + '</span></div>' +
+      '<p class="lg-bl-small">' + (ch ? 'Bonifici da effettuare per chiudere i conti. La chiusura del bilancio non esegue alcun pagamento.' : 'Calcolata come se le vendite finissero oggi: è un’indicazione, non un pagamento da fare adesso.') + '</p>';
+    if (!t.length) h += '<p class="lg-tr-none">Nessun bonifico necessario: tutti i saldi sono in pari.</p>';
+    else h += '<ol class="lg-trs">' + t.map(function (x) {
+      return '<li class="lg-tr"><span class="lg-tr-p av-' + x.da + '">' + nome(x.da) + '</span><span class="lg-tr-arr" aria-hidden="true"><b>' + fe(x.importo) + '</b><i></i></span><span class="lg-tr-p av-' + x.a + '">' + nome(x.a) + '</span>' +
+        '<span class="lg-sr">' + nome(x.da) + ' → ' + nome(x.a) + ': ' + fe(x.importo) + '</span></li>';
+    }).join('') + '</ol>';
+    h += '<p class="lg-tr-sum"><b>' + t.length + '</b> ' + (t.length === 1 ? 'bonifico' : 'bonifici') + ' · totale trasferito <b>' + fe(tot) + '</b></p>';
+    if (!ch && r.residuo) {
+      h += '<p class="lg-bl-note">' + fe(Math.abs(r.residuo)) + (r.residuo > 0 ? ' non sono ancora stati incassati: i crediti sono ridotti in proporzione finché non arrivano.' : ' di incassi in più non sono spiegati dalle vendite: i debiti sono ridotti in proporzione finché la differenza non viene chiarita.') + '</p>';
+    }
+    return h + '</section>';
+  }
+
+  /* ---------------- dettaglio del calcolo ---------------- */
+  function dettaglioHTML(r) {
+    var e = r.economia, c = r.conteggi, cfg = r.config, P = r.persone;
+    function row(n, l, f, v) { return '<tr><td class="lg-bl-n">' + n + '</td><th>' + l + '<small>' + f + '</small></th><td class="num">' + v + '</td></tr>'; }
+    return '<details class="lg-box lg-bl-det" data-k="calc"' + (BS.open.calc ? ' open' : '') + '><summary><h2>Dettaglio del calcolo, passo per passo</h2></summary><div class="lg-bl-tw"><table class="lg-bl-t lg-bl-calc"><tbody>' +
+      row(1, 'Ricavo complessivo delle vendite', 'Somma dei prezzi di vendita di ' + paiaN(c.vendute), fe(e.ricavi)) +
+      row(2, 'Costo di acquisto delle vendute', 'Prezzo pagato + quota spedizione d’acquisto → profitto lordo ' + fe(e.lordo), '−' + fe(e.costoVenduto)) +
+      row(3, 'Compenso spedizioni di Benny', c.spedite + ' paia spedite × ' + fe(cfg.compensoSpedizione) + ' (' + c.mano + ' a mano: nessun compenso)', fe(e.compensoSpedizioni)) +
+      row(4, 'Profitto netto', 'Profitto lordo − compenso spedizioni', fe(e.netto)) +
+      row(5, 'Quota Gigi', 'max(0, profitto netto) × ' + pctBp(cfg.gigiBp), fe(e.gigi)) +
+      row(6, 'Profitto distribuibile', 'Netto − Gigi → Andrea ' + fe(e.quotaAndrea) + ' (' + pctBp(cfg.quotaAndreaBp) + '), Benny ' + fe(e.quotaBenny) + ' (' + pctBp(cfg.quotaBennyBp) + ')', fe(e.distribuibile)) +
+      row(7, 'Quota personale di Benny', 'Quota di profitto + compenso spedizioni', fe(e.quotaBenny + e.compensoSpedizioni)) +
+      row(8, 'Restituzione del capitale', 'Anticipi Andrea ' + fe(cfg.anticipi.andrea) + ' + Benny ' + fe(cfg.anticipi.benny) + ' − capitale in magazzino ' + fe(e.magazzinoCosto), fe(P.andrea.capitale + P.benny.capitale)) +
+      row(9, 'Scarpe trattenute (già ricevute)', 'Andrea ' + fe(e.trattenute.andrea) + ' · Benny ' + fe(e.trattenute.benny) + ' · Gigi ' + fe(e.trattenute.gigi) + ', al prezzo di acquisto', fe(e.trattenute.andrea + e.trattenute.benny + e.trattenute.gigi)) +
+      row(10, 'Incassi già ricevuti', 'Andrea ' + fe(P.andrea.incassato) + ' · Benny ' + fe(P.benny.incassato), fe(r.incassi.totale)) +
+      row(11, 'Saldi individuali', 'Andrea ' + fe(r.saldi.andrea, { segno: true }) + ' · Benny ' + fe(r.saldi.benny, { segno: true }) + ' · Gigi ' + fe(r.saldi.gigi, { segno: true }), 'Somma ' + fe(r.residuo)) +
+      '</tbody></table></div><p class="lg-bl-small">Tutti i calcoli sono in centesimi interi: nessun errore di arrotondamento. La somma dei saldi deve essere zero per poter chiudere; durante le vendite può differire per gli incassi mancanti o in eccesso.</p></details>';
+  }
+
+  /* ---------------- incassi ---------------- */
+  function incassiHTML(lock) {
+    return '<section id="bl-inc" class="lg-box lg-bl-inc"><div class="lg-box-h"><h2>Incassi registrati <small>' + S.incassi.length + '</small></h2>' +
+      (lock ? '' : '<button type="button" class="lg-btn primary" id="bl-inc-new">+ Registra incasso</button>') + '</div>' +
+      '<p class="lg-bl-small">Chi riceve un pagamento da un cliente lo registra qui. Gli incassi sono indipendenti dalle vendite: registrare una vendita non crea un incasso e viceversa.</p>' +
+      '<div id="bl-inc-formwrap" hidden></div>' +
+      '<div class="lg-tools lg-bl-filters"><select id="bl-f-p" aria-label="Filtra per persona"><option value="">Andrea e Benny</option><option value="andrea">Solo Andrea</option><option value="benny">Solo Benny</option></select>' +
+      '<label>Dal <input type="date" id="bl-f-da" aria-label="Dalla data"></label><label>Al <input type="date" id="bl-f-a" aria-label="Alla data"></label>' +
+      '<button type="button" class="lg-link" id="bl-f-reset" hidden>Azzera filtri</button></div>' +
+      '<p class="lg-countbar" id="bl-inc-count" aria-live="polite"></p>' +
+      '<div class="lg-bl-tw"><table class="lg-bl-t lg-bl-inct"><thead><tr><th>Data</th><th>Ricevuto da</th><th class="num">Importo</th><th>Scarpe</th><th>Nota</th><th><span class="lg-sr">Azioni</span></th></tr></thead><tbody id="bl-inc-body"></tbody></table></div></section>';
+  }
+  function renderIncassi(r, lock) {
+    var body = $('#bl-inc-body'); if (!body) return;
+    var list = S.incassi.filter(function (x) {
+      return (!BS.persona || x.persona === BS.persona) && (!BS.da || x.data >= BS.da) && (!BS.a || x.data <= BS.a);
+    }).sort(function (a, b) { return String(b.data).localeCompare(String(a.data)) || String(b.creato || '').localeCompare(String(a.creato || '')); });
+    var filtrato = BS.persona || BS.da || BS.a;
+    var tot = sumBy(list, function (x) { return x.importo_cent; });
+    $('#bl-inc-count').textContent = (filtrato ? list.length + ' di ' + S.incassi.length : list.length) + (list.length === 1 ? ' incasso' : ' incassi') + ' · totale ' + fe(tot);
+    $('#bl-f-reset').hidden = !filtrato;
+    if (!list.length) { body.innerHTML = '<tr><td colspan="6" class="lg-empty">' + (S.incassi.length ? 'Nessun incasso corrisponde ai filtri.' : 'Nessun incasso registrato.') + '</td></tr>'; return; }
+    body.innerHTML = list.map(function (x) {
+      var pi = r.incassi.perIncasso[x.id] || { righe: [], nonAttribuito: 0 };
+      var sc = (x.paia || []).map(function (id) {
+        var pp = r.incassi.perPaio[id];
+        return '<a href="#/' + esc(id) + '" class="lg-bl-chip' + (pp ? ' ' + PAG_ST[pp.stato][0] : ' bad') + '" title="' + esc(pp ? PAG_ST[pp.stato][1] : 'Non venduta') + '">' + esc(id) + '</a>';
+      }).join(' ');
+      if (pi.conScarpe && pi.nonAttribuito > 0) sc += '<small class="lg-warn-t">' + fe(pi.nonAttribuito) + ' oltre il prezzo</small>';
+      return '<tr><td data-l="Data">' + dataIt(x.data) + '</td><td data-l="Ricevuto da"><span class="lg-bl-who-b av-' + x.persona + '">' + nome(x.persona) + '</span></td>' +
+        '<td data-l="Importo" class="num"><b>' + fe(x.importo_cent) + '</b></td><td data-l="Scarpe">' + (sc || '<span class="lg-na">—</span>') + '</td>' +
+        '<td data-l="Nota">' + (x.nota ? esc(x.nota) : '<span class="lg-na">—</span>') + '</td>' +
+        '<td class="lg-bl-act">' + (lock ? '' : '<button type="button" class="lg-link" data-edit="' + esc(x.id) + '">Modifica</button><button type="button" class="lg-link lg-del" data-del="' + esc(x.id) + '">Elimina</button>') + '</td></tr>';
+    }).join('');
+  }
+  function incassoForm(x, r) {
+    x = x || { persona: BL.PERSONE.indexOf(BL_DI[S.chi]) !== -1 ? BL_DI[S.chi] : '', importo_cent: 0, data: oggi(), nota: '', paia: [] };
+    var ids = r.vendute.map(function (v) { return v.id; });
+    (x.paia || []).forEach(function (id) { if (ids.indexOf(id) === -1) ids.push(id); });
+    var items = ids.map(function (id) {
+      var v = r.vendute.filter(function (y) { return y.id === id; })[0], p = byId(id) || { id: id, nome: '' }, pp = r.incassi.perPaio[id];
+      var info = v ? (v.vendita ? 'venduta a ' + fe(v.vendita) + ' · incassati ' + fe(pp.attribuito) : 'prezzo di vendita mancante') : 'non risulta venduta';
+      return '<label class="lg-bl-pair" data-s="' + esc([id, p.nome, p.acquirente, p.taglia].join(' ').toLowerCase()) + '"><input type="checkbox" name="paia" value="' + esc(id) + '"' + ((x.paia || []).indexOf(id) !== -1 ? ' checked' : '') + '>' +
+        '<span><b>' + esc(id) + '</b> ' + esc(p.nome) + (p.taglia ? ' · Tg ' + esc(p.taglia) : '') + (p.acquirente ? ' · ' + esc(p.acquirente) : '') + '<small>' + info + '</small></span>' +
+        (pp ? '<span class="lg-bl-badge ' + PAG_ST[pp.stato][0] + '">' + PAG_ST[pp.stato][1] + '</span>' : '') + '</label>';
+    }).join('');
+    return '<form class="lg-bl-form" id="bl-inc-form" novalidate data-id="' + esc(x.id || '') + '"><h3>' + (x.id ? 'Modifica incasso' : 'Nuovo incasso') + '</h3>' +
+      '<fieldset class="lg-bl-who"><legend>Ricevuto da</legend>' + BL.PERSONE.map(function (k) {
+        return '<label><input type="radio" name="persona" value="' + k + '"' + (x.persona === k ? ' checked' : '') + '><span>' + nome(k) + '</span></label>';
+      }).join('') + '</fieldset>' +
+      '<div class="lg-fgrid"><label class="lg-f"><span>Importo (€)</span><input name="importo" inputmode="decimal" autocomplete="off" placeholder="Es. 230,00" value="' + (x.importo_cent ? centsIn(x.importo_cent) : '') + '"></label>' +
+      '<label class="lg-f"><span>Data</span><input type="date" name="data" value="' + esc(x.data || oggi()) + '"></label>' +
+      '<label class="lg-f wide"><span>Nota (facoltativa)</span><input name="nota" maxlength="500" value="' + esc(x.nota || '') + '" placeholder="Es. PayPal da Mario, contanti alla consegna…"></label></div>' +
+      '<fieldset class="lg-bl-pairs"><legend>Scarpe pagate con questo incasso (facoltativo)</legend>' +
+      (ids.length ? '<input type="search" id="bl-pair-q" placeholder="Filtra per ID, modello, acquirente…" aria-label="Filtra scarpe"><div class="lg-bl-pairlist">' + items + '</div>'
+        : '<p class="lg-empty">Nessuna scarpa venduta nell’inventario.</p>') + '</fieldset>' +
+      '<p class="lg-bl-err" id="bl-inc-err" role="alert" hidden></p>' +
+      '<div class="lg-form-foot"><button type="button" class="lg-btn" id="bl-inc-cancel">Annulla</button> <button type="submit" class="lg-btn primary">' + (x.id ? 'Salva modifiche' : 'Registra incasso') + '</button></div></form>';
+  }
+  function apriFormIncasso(x, r) {
+    var wrap = $('#bl-inc-formwrap');
+    wrap.innerHTML = incassoForm(x, r); wrap.hidden = false; S.editing = true;
+    var f = $('#bl-inc-form', wrap), q = $('#bl-pair-q', wrap), err = $('#bl-inc-err', wrap);
+    wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setTimeout(function () { var i = $('input[name=persona]:checked', f) ? f.importo : $('input[name=persona]', f); if (i) i.focus({ preventScroll: true }); }, 250);
+    if (q) q.addEventListener('input', function () {
+      var t = q.value.trim().toLowerCase();
+      $$('.lg-bl-pair', f).forEach(function (l) { l.hidden = !!t && l.dataset.s.indexOf(t) === -1 && !$('input', l).checked; });
+    });
+    function chiudi() { wrap.hidden = true; wrap.innerHTML = ''; S.editing = false; if (S.pendingRefresh) { S.pendingRefresh = false; rerender(); } else showSyncBadge(); }
+    $('#bl-inc-cancel', f).onclick = chiudi;
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var per = ($('input[name=persona]:checked', f) || {}).value, imp = BL.parseEuro(f.importo.value), data = f.data.value, msg = [];
+      if (!per) msg.push('indica chi ha ricevuto il pagamento');
+      if (imp == null || imp <= 0) msg.push('inserisci un importo valido maggiore di zero (es. 230,50)');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) msg.push('inserisci la data');
+      if (msg.length) { err.textContent = 'Controlla: ' + msg.join('; ') + '.'; err.hidden = false; return; }
+      var row = { persona: per, importo_cent: imp, data: data, nota: f.nota.value.trim() || null, paia: $$('input[name=paia]:checked', f).map(function (c) { return c.value; }) };
+      var id = f.dataset.id, btn = $('button[type=submit]', f);
+      btn.disabled = true; btn.textContent = 'Salvataggio…';
+      (id ? S.be.updIncasso(id, row) : S.be.addIncasso(row)).then(function () {
+        S.be.notify({ bilanci: true });
+        toast(id ? 'Incasso modificato' : 'Incasso di ' + fe(imp) + ' registrato');
+        wrap.hidden = true; S.editing = false; S.pendingRefresh = false;
+        return refresh();
+      }).catch(function (e) {
+        err.textContent = 'Salvataggio non riuscito: ' + (e.message || e); err.hidden = false;
+        btn.disabled = false; btn.textContent = id ? 'Salva modifiche' : 'Registra incasso';
+      });
+    });
+  }
+  function eliminaIncasso(id) {
+    var x = incassoById(id); if (!x) return;
+    if (!confirm('Eliminare l’incasso di ' + BL.formatEuro(x.importo_cent).replace(' ', ' ') + ' ricevuto da ' + nome(x.persona) + ' il ' + dataIt(x.data) + '?\n\nL’operazione non si può annullare.')) return;
+    S.be.delIncasso(id).then(function () { S.be.notify({ bilanci: true }); toast('Incasso eliminato'); return refresh(); })
+      .catch(function (e) { toast('Eliminazione non riuscita: ' + (e.message || e), true); });
+  }
+
+  /* ---------------- scarpe trattenute ---------------- */
+  function trattenuteHTML(r, lock) {
+    var cols = BL.PARTECIPANTI.map(function (k) {
+      var list = r.trattenute.filter(function (x) { return x.trattenutaDa === k; });
+      var tot = sumBy(list, function (x) { return x.costo; });
+      return '<div class="lg-tt"><h3><span class="lg-pc-av av-' + k + '" aria-hidden="true">' + nome(k).charAt(0) + '</span>' + nome(k) + ' <small>' + paiaN(list.length) + '</small></h3>' +
+        (list.length ? '<ul class="lg-tt-list">' + list.map(function (x) {
+          var p = byId(x.id) || x;
+          return '<li><a class="lg-ph lg-tt-ph" href="#/' + esc(x.id) + '"><img src="' + foto(p) + '" alt="' + esc(x.nome) + '" loading="lazy" width="1200" height="900"></a>' +
+            '<div class="lg-tt-b"><span class="lg-id">' + esc(x.id) + '</span><b class="lg-tt-n">' + esc(x.nome) + '</b><span>Taglia <b>' + esc(x.taglia) + '</b></span></div>' +
+            '<div class="lg-tt-v"><b>' + fe(x.costo) + '</b><small>pagato ' + fe(x.pagato) + ' + sped. ' + fe(x.quotaSpedizione) + '</small>' +
+            (lock ? '' : '<button type="button" class="lg-link lg-del" data-untrat="' + esc(x.id) + '">Rimetti in vendita</button>') + '</div></li>';
+        }).join('') + '</ul>' : '<p class="lg-empty">Nessuna scarpa trattenuta.</p>') +
+        '<p class="lg-tt-tot"><span>Valore complessivo</span><b>' + fe(tot) + '</b></p></div>';
+    }).join('');
+    var add = '';
+    if (!lock && r.disponibili.length) {
+      add = '<form class="lg-tt-add" id="bl-tt-add"><span>Segna una scarpa come trattenuta:</span><select name="paio" aria-label="Scarpa" required><option value="">Scegli il paio…</option>' +
+        r.disponibili.map(function (x) { return '<option value="' + esc(x.id) + '">' + esc(x.id + ' · Tg ' + x.taglia + ' · ' + shortName(x.nome) + ' · ' + BL.formatEuro(x.costo).replace(' ', ' ')) + '</option>'; }).join('') +
+        '</select><select name="chi" aria-label="Trattenuta da" required><option value="">da…</option>' + BL.PARTECIPANTI.map(function (k) { return '<option value="' + k + '">' + nome(k) + '</option>'; }).join('') + '</select><button class="lg-btn">Segna</button></form>';
+    }
+    return '<section id="bl-tratt" class="lg-box"><div class="lg-box-h"><h2>Scarpe trattenute personalmente' + tip('Una scarpa trattenuta vale il suo prezzo di acquisto (pagato + quota spedizione) e viene scalata dal saldo di chi l’ha tenuta, come denaro già ricevuto. Non è una vendita e non genera incassi mancanti.') + '</h2></div>' +
+      '<p class="lg-bl-small">Il dato viene dall’inventario (stato “Tenuta”, pulsante “La tiene uno di voi?” nella scheda del paio): modificarlo qui o lì è la stessa cosa.</p>' +
+      '<div class="lg-tts">' + cols + '</div>' + add + '</section>';
+  }
+  // Stesso meccanismo della scheda del paio: stato "tenuta" + tenuta_da (chiave del socio)
+  function setTrattenuta(id, chi) {
+    var p = byId(id); if (!p) return;
+    var d = clone(p);
+    if (chi) { d.stato = 'tenuta'; d.tenuta_da = SOCIO_DI[chi]; d.data_tenuta = oggi(); }
+    else { d.stato = 'disponibile'; delete d.tenuta_da; delete d.data_tenuta; }
+    savePaio(d, chi ? 'Tenuta da ' + nome(chi) : 'Rimessa in vendita').catch(function () {});
+  }
+
+  /* ---------------- proiezione ---------------- */
+  function proiezioneHTML(r) {
+    var n = r.conteggi.disponibili;
+    var h = '<section id="bl-proi" class="lg-box lg-bl-proi"><div class="lg-box-h"><h2>Proiezione a fine vendite</h2><span class="lg-bl-tag proi">Stima · non sono dati effettivi</span></div>';
+    if (!n) return h + '<p class="lg-bl-small">Tutte le paia sono già vendute o trattenute: i valori sopra sono già quelli finali.</p></section>';
+    var avg = r.conteggi.vendute ? Math.round(r.economia.ricavi / r.conteggi.vendute) : 20000;
+    var val = BS.prezzoMedio != null ? BS.prezzoMedio : avg;
+    return h + '<p class="lg-bl-small">Ipotesi: le ' + paiaN(n) + ' ancora disponibili vengono vendute e spedite al prezzo medio indicato' + (r.conteggi.vendute ? ' (di default, la media delle vendite fatte finora)' : '') + '. Le trattenute restano come sono.</p>' +
+      '<label class="lg-f lg-bl-proi-in"><span>Prezzo medio previsto per paio (€)</span><input id="bl-proi-p" inputmode="decimal" autocomplete="off" value="' + centsIn(val) + '"></label>' +
+      '<div class="lg-bl-kpis proi" id="bl-proi-out"></div></section>';
+  }
+  function aggiornaProiezione() {
+    var inp = $('#bl-proi-p'), out = $('#bl-proi-out'); if (!inp || !out) return;
+    var c = BL.parseEuro(inp.value);
+    if (c == null || c < 0) { out.innerHTML = '<p class="lg-bl-err">Inserisci un prezzo valido.</p>'; return; }
+    BS.prezzoMedio = c;
+    var p = BL.proiezione(bilanciInput(), c), e = p.economia;
+    function k(l, v, s, cls) { return '<div class="lg-kpi"><span class="lg-kpi-l">' + l + '</span><b class="' + (cls || '') + '">' + v + '</b><small>' + s + '</small></div>'; }
+    out.innerHTML = k('Ricavi stimati', fe(e.ricavi), paiaN(p.conteggi.vendute) + ' vendute in totale') +
+      k('Profitto netto stimato', fe(e.netto), 'compenso spedizioni ' + fe(e.compensoSpedizioni), sgn(e.netto)) +
+      k('Gigi stimato', fe(e.gigi), 'quota sul netto') +
+      k('Andrea stimato', fe(e.quotaAndrea), 'quota di profitto', sgn(e.quotaAndrea)) +
+      k('Benny stimato', fe(e.quotaBenny + e.compensoSpedizioni), 'quota ' + fe(e.quotaBenny) + ' + spedizioni', sgn(e.quotaBenny + e.compensoSpedizioni));
+  }
+
+  /* ---------------- impostazioni ---------------- */
+  function impostazioniHTML(r, lock) {
+    var c = r.config, tot = r.economia.costoTotale;
+    function f(name, label, val, hint) {
+      return '<label class="lg-f"><span>' + label + '</span><input name="' + name + '" inputmode="decimal" autocomplete="off" value="' + esc(val) + '"' + (lock ? ' disabled' : '') + '>' + (hint ? '<small>' + hint + '</small>' : '') + '</label>';
+    }
+    return '<details id="bl-imp" class="lg-box lg-bl-det lg-bl-imp" data-k="imp"' + (BS.open.imp ? ' open' : '') + '><summary><h2>Impostazioni</h2><small>Gigi ' + pctBp(c.gigiBp) + ' · Andrea/Benny ' + pctBp(c.quotaAndreaBp) + '/' + pctBp(c.quotaBennyBp) +
+      ' · ' + fe(c.compensoSpedizione) + ' a spedizione · anticipi ' + fe(c.anticipi.andrea) + ' / ' + fe(c.anticipi.benny) + '</small></summary>' +
+      '<form id="bl-imp-form" novalidate><div class="lg-fgrid">' +
+      f('gigi', 'Quota Gigi (% del profitto netto)', String(c.gigiBp / 100).replace('.', ','), 'Predefinito: 5%') +
+      f('andrea', 'Quota Andrea (% del distribuibile)', String(c.quotaAndreaBp / 100).replace('.', ','), 'A Benny va il resto: <b id="bl-imp-benny">' + pctBp(c.quotaBennyBp) + '</b>. Predefinito: 50%') +
+      f('comp', 'Compenso Benny per paio spedito (€)', centsIn(c.compensoSpedizione), 'Predefinito: 7 €') +
+      f('antA', 'Capitale anticipato da Andrea (€)', centsIn(c.anticipi.andrea)) +
+      f('antB', 'Capitale anticipato da Benny (€)', centsIn(c.anticipi.benny)) +
+      '</div><p class="lg-bl-small" id="bl-imp-check"></p><p class="lg-bl-err" id="bl-imp-err" role="alert" hidden></p>' +
+      (lock ? '<p class="lg-bl-small">Le impostazioni sono bloccate' + (chiusuraAttiva() ? ' perché il bilancio è chiuso.' : '.') + '</p>' :
+        '<div class="lg-form-foot"><button type="button" class="lg-btn" id="bl-imp-def">Valori predefiniti</button> <button type="submit" class="lg-btn primary">Salva impostazioni</button></div>') +
+      '</form><p class="lg-bl-small">Costo totale delle paia: <b>' + fe(tot) + '</b>. ' +
+      (c.anticipiFonte === 'gestionale' ? 'Gli anticipi non sono mai stati salvati: sono presi dal gestionale (acquisto anticipato da Benny).' : 'Anticipi salvati nelle impostazioni condivise.') + '</p></details>';
+  }
+  function bindImpostazioni(r) {
+    var f = $('#bl-imp-form'); if (!f || !f.gigi) return;
+    var tot = r.economia.costoTotale, chk = $('#bl-imp-check'), err = $('#bl-imp-err');
+    function leggi() {
+      return { gigi: BL.pctToBp(f.gigi.value), andrea: BL.pctToBp(f.andrea.value), comp: BL.parseEuro(f.comp.value), antA: BL.parseEuro(f.antA.value), antB: BL.parseEuro(f.antB.value) };
+    }
+    function check() {
+      var v = leggi(), ant = (v.antA || 0) + (v.antB || 0);
+      $('#bl-imp-benny').textContent = v.andrea == null ? '—' : pctBp(10000 - v.andrea);
+      chk.innerHTML = 'Somma degli anticipi: <b>' + fe(ant) + '</b> ' + (ant === tot ? '<span class="lg-ok">✓ uguale al costo totale</span>' : '<span class="lg-warn-t">≠ costo totale (' + fe(tot) + '): il bilancio non potrà essere chiuso</span>');
+    }
+    f.addEventListener('input', function () { S.editing = true; check(); });
+    check();
+    var def = $('#bl-imp-def');
+    if (def) def.onclick = function () {
+      var d = BL.DEFAULTS;
+      f.gigi.value = String(d.gigi_percentuale).replace('.', ','); f.andrea.value = String(d.quota_andrea_percentuale); f.comp.value = centsIn(d.compenso_spedizione_cent);
+      f.antA.value = '0'; f.antB.value = centsIn(BL.toCents((S.imp.acquisto || {}).totale));
+      S.editing = true; check();
+    };
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var v = leggi(), msg = [];
+      if (v.gigi == null) msg.push('quota Gigi tra 0 e 100');
+      if (v.andrea == null) msg.push('quota Andrea tra 0 e 100');
+      if (v.comp == null || v.comp < 0) msg.push('compenso per spedizione valido');
+      if (v.antA == null || v.antA < 0 || v.antB == null || v.antB < 0) msg.push('anticipi validi (0 se nessuno)');
+      if (msg.length) { err.textContent = 'Controlla: ' + msg.join('; ') + '.'; err.hidden = false; return; }
+      if (v.antA + v.antB !== tot && !confirm('La somma degli anticipi (' + BL.formatEuro(v.antA + v.antB) + ') è diversa dal costo totale delle paia (' + BL.formatEuro(tot) + ').\nSalvare comunque? Il bilancio non potrà essere chiuso finché non coincidono.')) return;
+      var val = { gigi_percentuale: v.gigi / 100, quota_andrea_percentuale: v.andrea / 100, compenso_spedizione_cent: v.comp, anticipi_cent: { andrea: v.antA, benny: v.antB }, aggiornato: new Date().toISOString() };
+      var btn = $('button[type=submit]', f); btn.disabled = true;
+      S.be.saveImp('bilanci', val).then(function () {
+        S.be.notify({ bilanci: true }); toast('Impostazioni salvate'); S.editing = false; S.pendingRefresh = false; return refresh();
+      }).catch(function (e) { err.textContent = 'Salvataggio non riuscito: ' + (e.message || e); err.hidden = false; btn.disabled = false; });
+    });
+  }
+
+  /* ---------------- chiusura ---------------- */
+  function chiusuraHTML(r, v, ch, attivi) {
+    var h = '<section id="bl-chiusura" class="lg-box lg-bl-close"><div class="lg-box-h"><h2>Chiusura definitiva del bilancio</h2></div>';
+    if (ch) {
+      return h + '<p class="lg-bl-small">Chiuso il ' + esc(fmtTs(ch.chiuso_il)) + ' da ' + esc(nome(ch.chiuso_da)) + '. Lo snapshot conserva tutti i dati e i calcoli usati per la liquidazione.</p>' +
+        '<div class="lg-bl-exp"><button type="button" class="lg-btn primary" data-export="pdf">Esporta PDF</button><button type="button" class="lg-btn" data-export="csv">Esporta CSV</button></div></section>';
+    }
+    h += '<p class="lg-bl-small">Si può chiudere solo quando tutti i controlli sono superati. La chiusura salva uno snapshot definitivo e non esegue alcun pagamento.</p><ul class="lg-chk">' +
+      v.controlli.map(function (x) {
+        return '<li class="' + (x.ok ? 'ok' : 'ko') + '"><span class="lg-chk-i" aria-hidden="true">' + (x.ok ? '✓' : '✕') + '</span><div><b>' + esc(x.label) + '</b><span class="lg-sr">' + (x.ok ? ' — superato' : ' — non superato') + '</span>' + (x.dettaglio ? '<small>' + esc(x.dettaglio) + '</small>' : '') + '</div></li>';
+      }).join('') + '</ul>' +
+      '<div class="lg-bl-exp"><button type="button" class="lg-btn primary" id="bl-close"' + (v.ok && attivi ? '' : ' disabled') + '>Chiudi bilancio</button>' +
+      '<button type="button" class="lg-btn" data-export="pdf">PDF provvisorio</button><button type="button" class="lg-btn" data-export="csv">CSV provvisorio</button></div>' +
+      (!attivi ? '<p class="lg-bl-small">Prima applica la migrazione del database (vedi avviso in alto).</p>' : '') + '</section>';
+    return h;
+  }
+  function bannerChiusura(ch, r) {
+    var s = ch.snapshot || {};
+    var cambiato = JSON.stringify([s.saldi, s.trasferimenti, s.economia]) !== JSON.stringify([r.saldi, r.trasferimenti, r.economia]);
+    return '<section class="lg-bl-closed"><div><b>Bilancio chiuso il ' + esc(fmtTs(ch.chiuso_il)) + ' da ' + esc(nome(ch.chiuso_da)) + '.</b> ' +
+      'Incassi, trattenute e impostazioni sono bloccati. I bonifici definitivi sono indicati nella compensazione finale.' +
+      (cambiato ? '<p class="lg-ferr">Dopo la chiusura sono cambiati dati nell’inventario: i valori qui sotto sono ricalcolati, ma la liquidazione resta quella dello snapshot (vedi bonifici ed export). Se serve correggere, riapri il bilancio.</p>' : '') +
+      '</div><div class="lg-bl-exp"><button type="button" class="lg-btn" data-export="pdf">Esporta PDF</button><button type="button" class="lg-btn" data-export="csv">Esporta CSV</button>' +
+      '<button type="button" class="lg-link" id="bl-riapri">Riapri bilancio</button></div></section>';
+  }
+  function riepilogoHTML(r) {
+    return '<div class="lg-bl-riep">' + BL.riepilogo(r).map(function (s) {
+      return '<table class="lg-bl-t"><caption>' + esc(s.titolo) + '</caption><tbody>' + s.righe.map(function (x) {
+        return '<tr><th>' + esc(x[0]) + '</th><td class="num">' + fe(x[1]) + '</td></tr>';
+      }).join('') + '</tbody></table>';
+    }).join('') + '</div>';
+  }
+  function dialogo(html, onOk) {
+    var dlg = document.createElement('dialog'); dlg.className = 'lg-bl-dlg';
+    dlg.innerHTML = '<form method="dialog" novalidate>' + html + '<p class="lg-bl-err" role="alert" hidden></p>' +
+      '<div class="lg-form-foot"><button value="annulla" class="lg-btn">Annulla</button> <button type="button" class="lg-btn primary" data-ok>Conferma</button></div></form>';
+    root.appendChild(dlg); S.editing = true;
+    var err = $('.lg-bl-err', dlg), ok = $('[data-ok]', dlg);
+    // Invio in un campo non deve chiudere la finestra senza conferma
+    $('form', dlg).addEventListener('submit', function (e) { if (!e.submitter || e.submitter.value !== 'annulla') { e.preventDefault(); if (!ok.disabled) ok.click(); } });
+    dlg.addEventListener('close', function () {
+      dlg.remove(); S.editing = false;
+      if (S.pendingRefresh) { S.pendingRefresh = false; rerender(); } else showSyncBadge();
+    });
+    ok.onclick = function () {
+      err.hidden = true; ok.disabled = true;
+      Promise.resolve().then(function () { return onOk($('form', dlg)); }).then(function () { dlg.close(); })
+        .catch(function (e) { err.textContent = e.message || String(e); err.hidden = false; ok.disabled = false; });
+    };
+    dlg.showModal();
+    return dlg;
+  }
+  function apriChiusura(rMostrato) {
+    var t = rMostrato.trasferimenti;
+    var dlg = dialogo('<h2>Conferma la chiusura del bilancio</h2><p class="lg-bl-small">Controlla il riepilogo. Dopo la conferma viene salvato uno snapshot definitivo con tutti i dati e i calcoli. Nessun pagamento viene eseguito.</p>' +
+      riepilogoHTML(rMostrato) + '<h3>Bonifici da effettuare (' + t.length + ')</h3><ul class="lg-bl-dlg-tr">' +
+      (t.length ? t.map(function (x) { return '<li><b>' + nome(x.da) + ' → ' + nome(x.a) + '</b>: ' + fe(x.importo) + '</li>'; }).join('') : '<li>Nessun bonifico necessario.</li>') + '</ul>' +
+      '<label class="lg-f"><span>Chi sta chiudendo il bilancio?</span><select name="chi">' + chiOpzioni(true) + '</select></label>' +
+      '<label class="lg-f-check"><input type="checkbox" name="conferma"><span>Ho verificato importi e bonifici: chiudi definitivamente.</span></label>', function (f) {
+      if (!f.chi.value) throw new Error('Indica chi sta chiudendo il bilancio.');
+      if (!f.conferma.checked) throw new Error('Spunta la conferma per procedere.');
+      S.busy = true;
+      // Ricarico i dati dal server: si chiude solo se nel frattempo nessuno ha cambiato nulla.
+      return refresh().then(function () {
+        S.busy = false;
+        var input = bilanciInput(), r = BL.calcola(input);
+        if (JSON.stringify([r.saldi, r.trasferimenti, r.economia]) !== JSON.stringify([rMostrato.saldi, rMostrato.trasferimenti, rMostrato.economia])) {
+          throw new Error('Nel frattempo qualcuno ha modificato i dati: chiudi questa finestra e ricontrolla il riepilogo.');
+        }
+        var snap = BL.creaSnapshot(input, r, { chiuso_il: new Date().toISOString(), chiuso_da: f.chi.value });
+        return S.be.addChiusura({ chiuso_il: snap.chiuso_il, chiuso_da: f.chi.value, snapshot: snap });
+      }, function (e) { S.busy = false; throw e; }).then(function () {
+        S.be.notify({ bilanci: true }); toast('Bilancio chiuso: snapshot definitivo salvato');
+        return refresh();   // con la finestra aperta il ridisegno avviene alla chiusura
+      });
+    });
+    dlg.classList.add('wide');
+  }
+  function apriRiapertura(ch) {
+    dialogo('<h2>Riaprire il bilancio?</h2><p class="lg-bl-small">La chiusura del ' + esc(fmtTs(ch.chiuso_il)) + ' verrà annullata ma lo snapshot resta salvato nello storico. Incassi, trattenute e impostazioni tornano modificabili.</p>' +
+      '<label class="lg-f"><span>Chi riapre?</span><select name="chi">' + chiOpzioni(true) + '</select></label>' +
+      '<label class="lg-f"><span>Motivo</span><input name="motivo" maxlength="300" placeholder="Es. incasso registrato due volte"></label>', function (f) {
+      if (!f.chi.value) throw new Error('Indica chi riapre il bilancio.');
+      if (!f.motivo.value.trim()) throw new Error('Scrivi il motivo della riapertura.');
+      return S.be.annullaChiusura(ch.id, { annullata_il: new Date().toISOString(), annullata_da: f.chi.value, motivo_annullamento: f.motivo.value.trim() }).then(function () {
+        S.be.notify({ bilanci: true }); toast('Bilancio riaperto'); return refresh();
+      });
+    });
+  }
+
+  /* ---------------- export ---------------- */
+  function fonteExport() {
+    var ch = chiusuraAttiva();
+    if (ch) return { r: ch.snapshot, incassi: ch.snapshot.incassi, definitivo: true, titolo: 'DEFINITIVO', data: 'Chiuso il ' + fmtTs(ch.chiuso_il) + ' da ' + nome(ch.chiuso_da) };
+    var input = bilanciInput();
+    return { r: BL.calcola(input), incassi: input.incassi, definitivo: false, titolo: 'PROVVISORIO (vendite in corso)', data: 'Situazione al ' + fmtTs(new Date().toISOString()) };
+  }
+  function scarica(blob, nomeFile) {
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = nomeFile; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+  function nomeExport(src, ext) { return 'bilancio-' + (src.definitivo ? 'definitivo' : 'provvisorio') + '-' + oggi() + '.' + ext; }
+  function esportaCSV() {
+    var src = fonteExport();
+    scarica(new Blob(['﻿' + BL.csv(src.r, { titolo: src.titolo, data: src.data, incassi: src.incassi })], { type: 'text/csv;charset=utf-8' }), nomeExport(src, 'csv'));
+  }
+  function esportaPDF() {
+    var src = fonteExport(), r = src.r;
+    toast('Preparazione del PDF…');
+    return loadScript(PDF_LIB).then(function () {
+      var doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4' });
+      var X = 16, R = 194, y = 18;
+      function txt(s) { return String(s == null ? '' : s).replace(/ /g, ' ').replace(/[−–]/g, '-').replace(/→/g, '->').replace(/[’‘]/g, "'"); }
+      function money(c) { return txt(BL.formatEuro(c)).replace('€', 'EUR'); }   // i font standard del PDF non garantiscono il simbolo €
+      function spazio(h) { if (y + h > 282) { doc.addPage(); y = 18; } }
+      function titolo(s) { spazio(14); y += 4; doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text(txt(s), X, y); y += 2; doc.setDrawColor(180); doc.line(X, y, R, y); y += 5; }
+      function riga(l, v, bold) {
+        spazio(6); doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(10);
+        var lines = doc.splitTextToSize(txt(l), 130); doc.text(lines, X, y); if (v != null) doc.text(txt(v), R, y, { align: 'right' }); y += 5 * lines.length;
+      }
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(17); doc.text('Bilancio vendite Golden Goose', X, y); y += 7;
+      doc.setFontSize(11); doc.text(txt(src.titolo), X, y); y += 5;
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(90); doc.text(txt(src.data + ' · Generato il ' + fmtTs(new Date().toISOString())), X, y); doc.setTextColor(0); y += 4;
+      BL.riepilogo(r).forEach(function (s) {
+        titolo(s.titolo);
+        s.righe.forEach(function (x, i) { riga(x[0], money(x[1]), /Profitto (netto|distribuibile)|Totale spettante|Da ricevere|Da versare/.test(x[0]) || (s.titolo === 'Conto economico' && i === 2)); });
+      });
+      titolo('Bonifici (' + r.trasferimenti.length + ')');
+      if (!r.trasferimenti.length) riga('Nessun bonifico necessario.');
+      r.trasferimenti.forEach(function (t) { riga(nome(t.da) + ' -> ' + nome(t.a), money(t.importo), true); });
+      if (!src.definitivo) { spazio(10); doc.setFontSize(8.5); doc.setTextColor(120); doc.text(txt('Compensazione provvisoria: indicazione, non un pagamento da effettuare ora.'), X, y + 1); doc.setTextColor(0); y += 6; }
+      var paia = BL.righeExport(r);
+      var tr = paia.filter(function (p) { return p.tipo === 'trattenuta'; });
+      titolo('Scarpe trattenute (' + tr.length + ')');
+      if (!tr.length) riga('Nessuna.');
+      tr.forEach(function (p) { riga(p.id + ' · ' + p.nome + ' · Tg ' + p.taglia + ' · ' + (p.trattenuta_da ? nome(p.trattenuta_da) : 'persona da indicare'), money(p.costo_cent)); });
+      var ve = paia.filter(function (p) { return p.tipo === 'venduta'; });
+      titolo('Vendite (' + ve.length + ')');
+      ve.forEach(function (p) { riga(p.id + ' · ' + p.nome + ' · Tg ' + p.taglia + ' · ' + (BL.CONSEGNE[p.consegna] || ''), money(p.vendita_cent)); });
+      var inc = (src.incassi || []).slice().sort(function (a, b) { return String(a.data).localeCompare(String(b.data)); });
+      titolo('Incassi (' + inc.length + ')');
+      inc.forEach(function (x) { riga(dataIt(x.data) + ' · ' + nome(x.persona) + ((x.paia || []).length ? ' · ' + x.paia.join(', ') : '') + (x.nota ? ' · ' + x.nota : ''), money(x.importo_cent)); });
+      var n = doc.getNumberOfPages();
+      for (var i = 1; i <= n; i++) { doc.setPage(i); doc.setFontSize(8); doc.setTextColor(140); doc.text('Pagina ' + i + ' di ' + n, R, 290, { align: 'right' }); }
+      doc.save(nomeExport(src, 'pdf'));
+    }).catch(function (e) { toast('PDF non generato: ' + (e.message || e), true); });
+  }
+
+  /* ---------------- tooltip (formule e grafici) ---------------- */
+  var tipBox = null;
+  function showTip(el) {
+    if (!tipBox) { tipBox = document.createElement('div'); tipBox.className = 'lg-tipbox'; tipBox.setAttribute('role', 'tooltip'); document.body.appendChild(tipBox); }
+    tipBox.textContent = el.dataset.tip; tipBox.style.display = 'block'; tipBox._for = el;
+    var b = el.getBoundingClientRect(), w = tipBox.offsetWidth, hh = tipBox.offsetHeight;
+    var x = Math.min(Math.max(8, b.left + b.width / 2 - w / 2), window.innerWidth - w - 8), y = b.top - hh - 8;
+    if (y < 8) y = b.bottom + 8;
+    tipBox.style.left = x + 'px'; tipBox.style.top = y + 'px';
+  }
+  function hideTip() { if (tipBox) { tipBox.style.display = 'none'; tipBox._for = null; } }
+
+  function bindBilanci(r, lock) {
+    if (!BS.bound) {
+      BS.bound = true;
+      root.addEventListener('mouseover', function (e) { var t = e.target.closest && e.target.closest('[data-tip]'); if (t && root.contains(t)) showTip(t); });
+      root.addEventListener('mouseout', function (e) { var t = e.target.closest && e.target.closest('[data-tip]'); if (t && !t.contains(e.relatedTarget) && document.activeElement !== t) hideTip(); });
+      root.addEventListener('focusin', function (e) { var t = e.target.closest && e.target.closest('[data-tip]'); if (t) showTip(t); else hideTip(); });
+      root.addEventListener('focusout', function (e) { if (e.target.closest && e.target.closest('[data-tip]')) hideTip(); });
+      root.addEventListener('click', function (e) {
+        var t = e.target.closest && e.target.closest('.lg-ftip');
+        if (t) { e.preventDefault(); if (tipBox && tipBox._for === t && tipBox.style.display === 'block') hideTip(); else showTip(t); }
+      });
+      window.addEventListener('scroll', hideTip, { passive: true });
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideTip(); });
+    }
+    hideTip();
+    $$('[data-jump]', root).forEach(function (b) {
+      b.onclick = function () { var el = document.getElementById(b.dataset.jump); if (!el) return; if (el.tagName === 'DETAILS') el.open = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+    });
+    $$('details[data-k]', root).forEach(function (d) { d.addEventListener('toggle', function () { BS.open[d.dataset.k] = d.open; }); });
+
+    var fp = $('#bl-f-p'), fda = $('#bl-f-da'), fa = $('#bl-f-a');
+    fp.value = BS.persona; fda.value = BS.da; fa.value = BS.a;
+    function filtra() { BS.persona = fp.value; BS.da = fda.value; BS.a = fa.value; renderIncassi(r, lock); }
+    [fp, fda, fa].forEach(function (el) { el.addEventListener('input', filtra); el.addEventListener('change', filtra); });
+    $('#bl-f-reset').onclick = function () { fp.value = fda.value = fa.value = ''; filtra(); };
+    renderIncassi(r, lock);
+    $('#bl-inc-body').addEventListener('click', function (e) {
+      var ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-del]');
+      if (ed) apriFormIncasso(incassoById(ed.dataset.edit), r);
+      if (del) eliminaIncasso(del.dataset.del);
+    });
+    var nb = $('#bl-inc-new'); if (nb) nb.onclick = function () { apriFormIncasso(null, r); };
+
+    var add = $('#bl-tt-add');
+    if (add) add.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!add.paio.value || !add.chi.value) { toast('Scegli il paio e chi lo trattiene', true); return; }
+      var p = byId(add.paio.value);
+      if (confirm('Segnare ' + p.id + ' (' + p.nome + ', Tg ' + p.taglia + ') come trattenuta da ' + nome(add.chi.value) + '?\nVarrà nel bilancio al prezzo di acquisto.')) setTrattenuta(p.id, add.chi.value);
+    });
+    $$('[data-untrat]', root).forEach(function (b) {
+      b.onclick = function () { var p = byId(b.dataset.untrat); if (p && confirm('Rimettere in vendita ' + p.id + ' (oggi tenuta da ' + nome(BL.classifica(p).trattenutaDa || '—') + ')?')) setTrattenuta(p.id, null); };
+    });
+
+    var pi = $('#bl-proi-p');
+    if (pi) { pi.addEventListener('input', aggiornaProiezione); aggiornaProiezione(); }
+    bindImpostazioni(r);
+
+    var cb = $('#bl-close'); if (cb) cb.onclick = function () { apriChiusura(r); };
+    var ra = $('#bl-riapri'); if (ra) ra.onclick = function () { apriRiapertura(chiusuraAttiva()); };
+    $$('[data-export]', root).forEach(function (b) { b.onclick = function () { if (b.dataset.export === 'pdf') esportaPDF(); else esportaCSV(); }; });
   }
 
   /* ---------------- Toast ---------------- */
