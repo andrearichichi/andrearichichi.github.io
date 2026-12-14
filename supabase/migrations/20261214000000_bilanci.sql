@@ -26,10 +26,10 @@ create index if not exists incassi_data_idx on public.incassi(data);
 create table if not exists public.bilanci_chiusure (
   id                   uuid primary key default gen_random_uuid(),
   chiuso_il            timestamptz not null default now(),
-  chiuso_da            text not null check (chiuso_da in ('andrea', 'benny', 'gigi')),
+  chiuso_da            text not null check (chiuso_da in ('andrea', 'benny')),
   snapshot             jsonb not null,
   annullata_il         timestamptz,
-  annullata_da         text check (annullata_da in ('andrea', 'benny', 'gigi')),
+  annullata_da         text check (annullata_da in ('andrea', 'benny')),
   motivo_annullamento  text
 );
 -- Al massimo una chiusura valida alla volta

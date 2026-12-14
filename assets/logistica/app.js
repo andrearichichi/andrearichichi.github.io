@@ -1929,7 +1929,7 @@
     var dlg = dialogo('<h2>Conferma la chiusura del bilancio</h2><p class="lg-bl-small">Controlla il riepilogo. Dopo la conferma viene salvato uno snapshot definitivo con tutti i dati e i calcoli. Nessun pagamento viene eseguito.</p>' +
       riepilogoHTML(rMostrato) + '<h3>Bonifici da effettuare (' + t.length + ')</h3><ul class="lg-bl-dlg-tr">' +
       (t.length ? t.map(function (x) { return '<li><b>' + nome(x.da) + ' → ' + nome(x.a) + '</b>: ' + fe(x.importo) + '</li>'; }).join('') : '<li>Nessun bonifico necessario.</li>') + '</ul>' +
-      '<label class="lg-f"><span>Chi sta chiudendo il bilancio?</span><select name="chi">' + chiOpzioni(true) + '</select></label>' +
+      '<label class="lg-f"><span>Chi sta chiudendo il bilancio?</span><select name="chi">' + chiOpzioni(false) + '</select></label>' +
       '<label class="lg-f-check"><input type="checkbox" name="conferma"><span>Ho verificato importi e bonifici: chiudi definitivamente.</span></label>', function (f) {
       if (!f.chi.value) throw new Error('Indica chi sta chiudendo il bilancio.');
       if (!f.conferma.checked) throw new Error('Spunta la conferma per procedere.');
@@ -1952,7 +1952,7 @@
   }
   function apriRiapertura(ch) {
     dialogo('<h2>Riaprire il bilancio?</h2><p class="lg-bl-small">La chiusura del ' + esc(fmtTs(ch.chiuso_il)) + ' verrà annullata ma lo snapshot resta salvato nello storico. Incassi, trattenute e impostazioni tornano modificabili.</p>' +
-      '<label class="lg-f"><span>Chi riapre?</span><select name="chi">' + chiOpzioni(true) + '</select></label>' +
+      '<label class="lg-f"><span>Chi riapre?</span><select name="chi">' + chiOpzioni(false) + '</select></label>' +
       '<label class="lg-f"><span>Motivo</span><input name="motivo" maxlength="300" placeholder="Es. incasso registrato due volte"></label>', function (f) {
       if (!f.chi.value) throw new Error('Indica chi riapre il bilancio.');
       if (!f.motivo.value.trim()) throw new Error('Scrivi il motivo della riapertura.');
