@@ -25,7 +25,6 @@
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
   function groupIt(s) { return s.replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
   function cmpId(a, b) { return String(a.id).localeCompare(String(b.id), undefined, { numeric: true }); }
-  function uniq(a) { var o = []; (a || []).forEach(function (x) { if (o.indexOf(x) === -1) o.push(x); }); return o; }
 
   /** Testo in euro scritto da una persona ("1.250,50", "1250.5", "€ 12") → centesimi, o null se non valido. */
   function parseEuro(v) {
@@ -169,57 +168,40 @@
     return { gigiBp: gigiBp, quotaAndreaBp: qaBp, quotaBennyBp: 10000 - qaBp, compensoSpedizione: comp, anticipi: anticipi, anticipiFonte: fonte, errori: errori };
   }
 
-  /* ---------------- riconciliazione incassi ↔ vendite ---------------- */
-
-  function cmpIncasso(a, b) {
-    return String(a.data || '').localeCompare(String(b.data || '')) ||
-      String(a.creato || '').localeCompare(String(b.creato || '')) || String(a.id).localeCompare(String(b.id));
-  }
+  /* ---------------- incassi: chi ha ricevuto i soldi di ogni vendita ---------------- */
 
   /**
-   * Gli incassi sono indipendenti dalle vendite. Quando un incasso indica una o più scarpe,
-   * il suo importo viene attribuito a quelle scarpe nell'ordine indicato, senza mai superare
-   * il prezzo di vendita residuo: la stessa vendita non può risultare pagata due volte e
-   * lo stesso pagamento non può coprire più del suo importo.
+   * Chi ha incassato una vendita. Ogni vendita finisce per intero sul conto di UNA persona
+   * (Andrea o Benny), mai divisa: la divisione avviene solo con il bilancio.
+   *  - incassato_da (indicato nei Bilanci) ha la precedenza;
+   *  - altrimenti il venditore assegnato nell'inventario (campo "Venditori"), se è Andrea o Benny;
+   *  - "Andrea + Benny" o nessun venditore: da indicare.
    */
-  function riconcilia(vendute, incassi) {
-    var dovuto = {}, attribuito = {}, collegati = {};
-    vendute.forEach(function (v) { dovuto[v.id] = v.vendita; attribuito[v.id] = 0; });
-    var perIncasso = {}, avvisi = [], perPersona = { andrea: 0, benny: 0 };
-    var totale = 0, associato = 0;
-    incassi.slice().sort(cmpIncasso).forEach(function (inc) {
-      var importo = inc.importo_cent, resto = importo, righe = [];
-      totale += importo;
-      if (perPersona[inc.persona] != null) perPersona[inc.persona] += importo;
-      var paia = uniq(inc.paia);
-      paia.forEach(function (pid) {
-        if (!Object.prototype.hasOwnProperty.call(dovuto, pid)) { avvisi.push({ tipo: 'non_venduta', incasso: inc.id, paio: pid }); return; }
-        (collegati[pid] = collegati[pid] || []).push(inc.id);
-        var q = Math.max(0, Math.min(resto, dovuto[pid] - attribuito[pid]));
-        attribuito[pid] += q; resto -= q;
-        righe.push({ paio: pid, importo: q });
-      });
-      if (paia.length) {
-        associato += importo - resto;
-        if (resto > 0) avvisi.push({ tipo: 'eccedente', incasso: inc.id, importo: resto });
-      }
-      perIncasso[inc.id] = { righe: righe, nonAttribuito: resto, conScarpe: paia.length > 0 };
-    });
-    var perPaio = {};
+  function chiIncassa(p) {
+    var x = String(p.incassato_da || '').toLowerCase();
+    if (x === 'andrea' || x === 'benny') return { persona: x, fonte: 'indicato' };
+    var a = p.assegnazione;
+    if (a === 'andrea' || a === 'benny') return { persona: a, fonte: 'venditore' };
+    return { persona: null, fonte: a === 'entrambi' ? 'entrambi' : 'nessuno' };
+  }
+
+  /** Incassi ricavati dalle vendite: ogni prezzo di vendita è contato una sola volta, sul conto di chi l'ha incassato. */
+  function riconcilia(vendute) {
+    var perPersona = { andrea: 0, benny: 0 }, perPaio = {}, elenco = [], daIndicare = [];
     vendute.forEach(function (v) {
-      var a = attribuito[v.id], stato;
-      if (!v.vendita) stato = 'senza_prezzo';
-      else if (a >= v.vendita) stato = 'pagata';
-      else if (a > 0) stato = 'parziale';
-      else stato = collegati[v.id] ? 'da_incassare' : 'non_associata';
-      perPaio[v.id] = { attribuito: a, residuo: Math.max(0, v.vendita - a), stato: stato, incassi: collegati[v.id] || [] };
+      var stato = !v.vendita ? 'senza_prezzo' : v.incassatoDa ? 'incassata' : 'da_indicare';
+      var importo = v.incassatoDa ? v.vendita : 0;
+      if (v.incassatoDa) {
+        perPersona[v.incassatoDa] += importo;
+        if (importo) elenco.push({ paio: v.id, nome: v.nome, persona: v.incassatoDa, importo_cent: importo, data: v.dataVendita || '' });
+      } else if (v.vendita) daIndicare.push(v.id);
+      perPaio[v.id] = { persona: v.incassatoDa, fonte: v.fonteIncasso, importo: importo, stato: stato };
     });
+    var totale = perPersona.andrea + perPersona.benny;
     var R = sum(vendute, function (v) { return v.vendita; });
-    var diff = totale - R;
     return {
-      totale: totale, perPersona: perPersona, associato: associato, nonAssociato: totale - associato,
-      vendite: R, differenza: diff, stato: diff === 0 ? 'verde' : diff < 0 ? 'arancione' : 'rosso',
-      perIncasso: perIncasso, perPaio: perPaio, avvisi: avvisi
+      totale: totale, perPersona: perPersona, vendite: R, differenza: totale - R, daIndicare: daIndicare,
+      stato: totale === R ? 'verde' : 'arancione', perPaio: perPaio, elenco: elenco
     };
   }
 
@@ -305,25 +287,25 @@
   /* ---------------- calcolo completo ---------------- */
 
   /**
-   * input: { paia, acquisto, incassi, config }
-   *  - paia: righe dell'inventario (pagato, vendita in euro; stato; modalita_consegna; trattenuta)
-   *  - incassi: { id, persona, importo_cent, data, nota, paia: [id…] }
+   * input: { paia, acquisto, config }
+   *  - paia: righe dell'inventario (pagato, vendita in euro; stato; modalita_consegna; tenuta_da;
+   *    assegnazione = venditore; incassato_da = conto su cui è arrivato il pagamento, se indicato)
    *  - config: impostazioni salvate (vedi normalizzaConfig)
    */
   function calcola(input) {
     var acquisto = input.acquisto || {};
     var cfg = normalizzaConfig(input.config, acquisto);
-    var incassi = (input.incassi || []).filter(function (x) { return x && isInt(x.importo_cent); });
     var paia = (input.paia || []).slice().sort(cmpId);
     var costi = costiPaia(paia, acquisto);
 
     var righe = paia.map(function (p) {
-      var c = classifica(p), k = costi[p.id];
+      var c = classifica(p), k = costi[p.id], ci = c.tipo === 'venduta' ? chiIncassa(p) : { persona: null, fonte: null };
       return {
         id: p.id, nome: p.nome || '', codice: p.codice || '', taglia: p.taglia, sesso: p.sesso || '', stato: p.stato,
         modalita: p.modalita_consegna || '', tipo: c.tipo, consegna: c.consegna, trattenutaDa: c.trattenutaDa, conflitto: c.conflitto,
         pagato: k.pagato, quotaSpedizione: k.quotaSpedizione, costo: k.costo, listino: toCents(p.listino),
-        vendita: c.tipo === 'venduta' ? (isInt(p._venditaCent) ? p._venditaCent : toCents(p.vendita)) : 0
+        vendita: c.tipo === 'venduta' ? (isInt(p._venditaCent) ? p._venditaCent : toCents(p.vendita)) : 0,
+        incassatoDa: ci.persona, fonteIncasso: ci.fonte, dataVendita: p.data_vendita || ''
       };
     });
     var vendute = righe.filter(function (r) { return r.tipo === 'venduta'; });
@@ -353,7 +335,7 @@
     // 9–10: trattenute e incassi
     var tratt = { andrea: 0, benny: 0, gigi: 0 };
     trattenute.forEach(function (r) { if (r.trattenutaDa) tratt[r.trattenutaDa] += r.costo; });
-    var ric = riconcilia(vendute, incassi);
+    var ric = riconcilia(vendute);
 
     var persone = {};
     PERSONE.forEach(function (k, i) {
@@ -403,7 +385,7 @@
       q.stato = 'spedito'; q.modalita_consegna = SPEDIZIONE; q._venditaCent = Math.max(0, prezzoMedioCent | 0);
       return q;
     });
-    var r = calcola({ paia: paia, acquisto: input.acquisto, incassi: [], config: input.config });
+    var r = calcola({ paia: paia, acquisto: input.acquisto, config: input.config });
     return { economia: r.economia, conteggi: r.conteggi, prezzoMedio: prezzoMedioCent, paiaStimate: (input.paia || []).filter(function (p) { return classifica(p).tipo === 'disponibile'; }).length };
   }
 
@@ -422,8 +404,8 @@
     add('consegne', 'Ogni vendita è spedita o consegnata a mano', !nonConsegnate.length,
       'Da classificare o ancora da consegnare: ' + ids(nonConsegnate));
 
-    add('incassi', 'Gli incassi corrispondono alle vendite', res.incassi.differenza === 0,
-      res.incassi.differenza < 0 ? 'Mancano ' + formatEuro(-res.incassi.differenza) + ' di incassi' : 'Incassi in eccesso di ' + formatEuro(res.incassi.differenza));
+    add('incassi', 'Per ogni vendita è indicato chi ha incassato', !res.incassi.daIndicare.length,
+      'Da indicare (Andrea o Benny) per ' + res.incassi.daIndicare.join(', '));
 
     var mancanti = [];
     var senzaPrezzo = res.vendute.filter(function (r) { return r.vendita <= 0; });
@@ -433,8 +415,6 @@
     if (e.totaleAcquisto <= 0) mancanti.push("totale dell'acquisto mancante");
     var senzaSocio = res.trattenute.filter(function (r) { return !r.trattenutaDa; });
     if (senzaSocio.length) mancanti.push('scarpe tenute senza indicare da chi: ' + ids(senzaSocio));
-    var nonVend = res.incassi.avvisi.filter(function (a) { return a.tipo === 'non_venduta'; });
-    if (nonVend.length) mancanti.push('incassi collegati a scarpe non vendute: ' + uniq(nonVend.map(function (a) { return a.paio; })).join(', '));
     if (res.config.errori.length) mancanti.push(res.config.errori.join('; '));
     add('dati', 'Nessun dato economico mancante', !mancanti.length, mancanti.join(' · '));
 
@@ -456,9 +436,9 @@
       versione: 1, chiuso_il: meta.chiuso_il, chiuso_da: meta.chiuso_da,
       config: res.config, acquisto: input.acquisto || {},
       paia: res.righe.map(function (r) {
-        return { id: r.id, nome: r.nome, codice: r.codice, taglia: r.taglia, stato: r.stato, tipo: r.tipo, consegna: r.consegna, trattenuta_da: r.trattenutaDa, costo_cent: r.costo, vendita_cent: r.vendita };
+        return { id: r.id, nome: r.nome, codice: r.codice, taglia: r.taglia, stato: r.stato, tipo: r.tipo, consegna: r.consegna, trattenuta_da: r.trattenutaDa, costo_cent: r.costo, vendita_cent: r.vendita, incassato_da: r.incassatoDa };
       }),
-      incassi: (input.incassi || []).map(function (x) { return { id: x.id, persona: x.persona, importo_cent: x.importo_cent, data: x.data, nota: x.nota || '', paia: x.paia || [] }; }),
+      incassi: res.incassi.elenco,
       conteggi: res.conteggi, economia: res.economia, persone: res.persone, gigi: res.gigi,
       saldi: res.saldi, trasferimenti: res.trasferimenti
     };
@@ -482,7 +462,7 @@
       return [
         riga('Capitale anticipato', p.anticipo), riga('Capitale da recuperare', p.capitale), riga('Quota di profitto', p.quotaProfitto),
         riga('Compensi aggiuntivi', p.compensi), riga('Valore scarpe trattenute', -p.trattenute), riga('Totale spettante in denaro', p.spettanteDenaro),
-        riga('Incassato personalmente', -p.incassato), riga(p.saldo >= 0 ? 'Da ricevere' : 'Da versare', Math.abs(p.saldo))
+        riga('Incassato sul proprio conto', -p.incassato), riga(p.saldo >= 0 ? 'Da ricevere' : 'Da versare', Math.abs(p.saldo))
       ];
     }
   }
@@ -494,12 +474,12 @@
   function righeExport(r) {
     if (r.paia) return r.paia;
     return r.righe.map(function (x) {
-      return { id: x.id, nome: x.nome, codice: x.codice, taglia: x.taglia, stato: x.stato, tipo: x.tipo, consegna: x.consegna, trattenuta_da: x.trattenutaDa, costo_cent: x.costo, vendita_cent: x.vendita };
+      return { id: x.id, nome: x.nome, codice: x.codice, taglia: x.taglia, stato: x.stato, tipo: x.tipo, consegna: x.consegna, trattenuta_da: x.trattenutaDa, costo_cent: x.costo, vendita_cent: x.vendita, incassato_da: x.incassatoDa };
     });
   }
   var CONSEGNE = { spedita: 'Spedita', mano: 'Consegnata a mano', in_attesa: 'Da consegnare', non_classificata: 'Da classificare' };
 
-  /** CSV (separatore ";", decimali con virgola: si apre direttamente in Excel italiano). meta.incassi: elenco incassi. */
+  /** CSV (separatore ";", decimali con virgola: si apre direttamente in Excel italiano). */
   function csv(r, meta) {
     meta = meta || {};
     var L = [];
@@ -517,8 +497,8 @@
     r.trasferimenti.forEach(function (t, i) { row(i + 1, NOMI[t.da], NOMI[t.a], centsCsv(t.importo)); });
     var paia = righeExport(r);
     row('');
-    row('Vendite', 'Modello', 'Taglia', 'Consegna', 'Prezzo di vendita (EUR)', 'Costo di acquisto (EUR)');
-    paia.filter(function (p) { return p.tipo === 'venduta'; }).forEach(function (p) { row(p.id, p.nome, p.taglia, CONSEGNE[p.consegna] || '', centsCsv(p.vendita_cent), centsCsv(p.costo_cent)); });
+    row('Vendite', 'Modello', 'Taglia', 'Consegna', 'Prezzo di vendita (EUR)', 'Costo di acquisto (EUR)', 'Incassato da');
+    paia.filter(function (p) { return p.tipo === 'venduta'; }).forEach(function (p) { row(p.id, p.nome, p.taglia, CONSEGNE[p.consegna] || '', centsCsv(p.vendita_cent), centsCsv(p.costo_cent), p.incassato_da ? NOMI[p.incassato_da] : 'Da indicare'); });
     row('');
     row('Scarpe trattenute', 'Modello', 'Taglia', 'Trattenuta da', 'Costo di acquisto (EUR)');
     paia.filter(function (p) { return p.tipo === 'trattenuta'; }).forEach(function (p) { row(p.id, p.nome, p.taglia, NOMI[p.trattenuta_da] || 'Da indicare', centsCsv(p.costo_cent)); });
@@ -528,11 +508,11 @@
       row('Ancora da vendere', 'Modello', 'Taglia', '', 'Costo di acquisto (EUR)');
       disp.forEach(function (p) { row(p.id, p.nome, p.taglia, '', centsCsv(p.costo_cent)); });
     }
-    var inc = meta.incassi || r.incassi;
+    var inc = r.incassi && r.incassi.elenco ? r.incassi.elenco : r.incassi;
     if (inc && inc.length != null) {
       row('');
-      row('Incassi', 'Ricevuto da', 'Importo (EUR)', 'Scarpe', 'Nota');
-      inc.slice().sort(cmpIncasso).forEach(function (x) { row(x.data, NOMI[x.persona], centsCsv(x.importo_cent), (x.paia || []).join(' '), x.nota || ''); });
+      row('Incassi', 'Modello', 'Incassato da', 'Importo (EUR)', 'Data vendita');
+      inc.forEach(function (x) { row(x.paio, x.nome || '', NOMI[x.persona], centsCsv(x.importo_cent), x.data || ''); });
     }
     return L.join('\n');
   }
@@ -540,7 +520,7 @@
   return {
     PERSONE: PERSONE, PARTECIPANTI: PARTECIPANTI, NOMI: NOMI, DEFAULTS: DEFAULTS, SPEDIZIONE: SPEDIZIONE, A_MANO: A_MANO,
     parseEuro: parseEuro, toCents: toCents, formatEuro: formatEuro, pctToBp: pctToBp, bpToPct: bpToPct, quota: quota, allocate: allocate,
-    costiPaia: costiPaia, classifica: classifica, normalizzaConfig: normalizzaConfig, riconcilia: riconcilia,
+    costiPaia: costiPaia, classifica: classifica, chiIncassa: chiIncassa, normalizzaConfig: normalizzaConfig, riconcilia: riconcilia,
     compensa: compensa, verificaTrasferimenti: verificaTrasferimenti, saldiCompensabili: saldiCompensabili,
     calcola: calcola, proiezione: proiezione, verificaChiusura: verificaChiusura, creaSnapshot: creaSnapshot,
     riepilogo: riepilogo, righeExport: righeExport, csv: csv, CONSEGNE: CONSEGNE

@@ -29,9 +29,11 @@ function spedita(prezzo) { return { stato: 'spedito', modalita_consegna: 'Spediz
 function aMano(prezzo) { return { stato: 'concluso', modalita_consegna: 'A mano', vendita: prezzo }; }
 var ACQ = { spedizione: 0, totale: 400 };
 function quattroSpedite() { return [1, 2, 3, 4].map(function (i) { return paio('GG-00' + i, 100, spedita(200)); }); }
-var nInc = 0;
-function inc(persona, euro, paia, data) { nInc++; return { id: 'i' + nInc, persona: persona, importo_cent: Math.round(euro * 100), data: data || '2026-12-0' + (1 + nInc % 9), nota: '', paia: paia || [] }; }
-function run(paia, incassi, config, acquisto) { return B.calcola({ paia: paia, acquisto: acquisto || ACQ, incassi: incassi || [], config: config }); }
+/* chi: venditore di ogni paio (campo "Venditori" = assegnazione). 'andrea' | 'benny' per tutte, oppure un array per posizione. */
+function run(paia, chi, config, acquisto) {
+  paia.forEach(function (p, i) { var k = typeof chi === 'string' ? chi : Array.isArray(chi) ? chi[i] : null; if (k) p.assegnazione = k; });
+  return B.calcola({ paia: paia, acquisto: acquisto || ACQ, config: config });
+}
 function sommaSaldi(r) { return r.saldi.andrea + r.saldi.benny + r.saldi.gigi; }
 function trasf(r) { return r.trasferimenti.map(function (t) { return t.da + '>' + t.a + ':' + t.importo; }); }
 
@@ -63,77 +65,75 @@ test('la spedizione d\'acquisto è divisa al centesimo sulle paia', function () 
 });
 test('arrotondamenti: la somma dei saldi resta esattamente zero', function () {
   var paia = [paio('GG-1', 33.33, spedita(77.77)), paio('GG-2', 33.33, aMano(41.11)), paio('GG-3', 33.34, spedita(99.99))];
-  var r = run(paia, [inc('andrea', 100.01), inc('benny', 118.86)], null, { spedizione: 0, totale: 100 });
+  var r = run(paia, ['andrea', 'benny', 'benny'], null, { spedizione: 0, totale: 100 });
   eq(r.economia.ricavi, 21887); eq(r.incassi.differenza, 0); eq(sommaSaldi(r), 0);
   eq(r.economia.quotaAndrea + r.economia.quotaBenny, r.economia.distribuibile);
   ok(B.verificaTrasferimenti(r.saldi, r.trasferimenti), 'i bonifici azzerano i saldi');
 });
 
-log('\nIncassi');
-test('tutti gli incassi ricevuti da Andrea', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 800)]);
+log('\nIncassi (ogni vendita per intero sul conto di chi la incassa)');
+test('tutte le vendite incassate da Andrea', function () {
+  var r = run(quattroSpedite(), 'andrea');
   var e = r.economia;
   eq([e.ricavi, e.costoVenduto, e.lordo, e.compensoSpedizioni, e.netto, e.gigi, e.distribuibile], [80000, 40000, 40000, 2800, 37200, 1860, 35340]);
   eq([e.quotaAndrea, e.quotaBenny], [17670, 17670]);
+  eq(r.incassi.perPersona, { andrea: 80000, benny: 0 });
   eq(r.saldi, { andrea: -62330, benny: 60470, gigi: 1860 });
   eq(trasf(r), ['andrea>benny:60470', 'andrea>gigi:1860']);
 });
-test('tutti gli incassi ricevuti da Benny', function () {
-  var r = run(quattroSpedite(), [inc('benny', 800)]);
+test('tutte le vendite incassate da Benny', function () {
+  var r = run(quattroSpedite(), 'benny');
   eq(r.saldi, { andrea: 17670, benny: -19530, gigi: 1860 });
   eq(trasf(r), ['benny>andrea:17670', 'benny>gigi:1860']);
 });
-test('incassi distribuiti equamente', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 400), inc('benny', 400)]);
+test('vendite incassate metà ciascuno', function () {
+  var r = run(quattroSpedite(), ['andrea', 'andrea', 'benny', 'benny']);
   eq(r.saldi, { andrea: -22330, benny: 20470, gigi: 1860 });
   eq(trasf(r), ['andrea>benny:20470', 'andrea>gigi:1860']);
-  eq(r.incassi.stato, 'verde');
+  eq(r.incassi.stato, 'verde'); eq(r.incassi.differenza, 0);
 });
-test('incassi mancanti: arancione, compensazione provvisoria comunque a somma zero', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 300), inc('benny', 300)]);
-  eq(r.incassi.stato, 'arancione'); eq(r.incassi.differenza, -20000); eq(r.residuo, 20000);
+test('venditore "Andrea + Benny" o nessuno: da indicare, la vendita non viene mai divisa', function () {
+  var r = run(quattroSpedite(), ['andrea', 'entrambi', 'benny', 'nessuno']);
+  eq(r.incassi.perPersona, { andrea: 20000, benny: 20000 }, 'nessuna divisione a metà');
+  eq(r.incassi.daIndicare, ['GG-002', 'GG-004']);
+  eq(r.incassi.perPaio['GG-002'], { persona: null, fonte: 'entrambi', importo: 0, stato: 'da_indicare' });
+  eq(r.incassi.perPaio['GG-004'].fonte, 'nessuno');
+  eq(r.incassi.stato, 'arancione'); eq(r.incassi.differenza, -40000); eq(r.residuo, 40000);
   var c = r.saldiCompensabili; eq(c.andrea + c.benny + c.gigi, 0);
   ok(B.verificaTrasferimenti(c, r.trasferimenti));
-  ok(!B.verificaChiusura(r).ok, 'non chiudibile');
+  var v = B.verificaChiusura(r).controlli.filter(function (x) { return x.id === 'incassi'; })[0];
+  ok(!v.ok); ok(/GG-002, GG-004/.test(v.dettaglio));
 });
-test('incassi eccedenti: rosso', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 500), inc('benny', 400)]);
-  eq(r.incassi.stato, 'rosso'); eq(r.incassi.differenza, 10000); eq(r.residuo, -10000);
-  var c = r.saldiCompensabili; eq(c.andrea + c.benny + c.gigi, 0);
+test('"incassato da" indicato nei Bilanci prevale sul venditore', function () {
+  var paia = quattroSpedite(); paia[1].incassato_da = 'benny'; paia[3].incassato_da = 'andrea';
+  var r = run(paia, ['andrea', 'andrea', 'entrambi', 'nessuno']);
+  eq(r.incassi.perPaio['GG-002'], { persona: 'benny', fonte: 'indicato', importo: 20000, stato: 'incassata' });
+  eq(r.incassi.perPaio['GG-001'].fonte, 'venditore');
+  eq(r.incassi.perPersona, { andrea: 40000, benny: 20000 }); eq(r.incassi.daIndicare, ['GG-003']);
+  paia[1].incassato_da = 'gigi';                              // valore non valido: si torna al venditore
+  eq(run(paia, null).incassi.perPaio['GG-002'].persona, 'andrea');
 });
-test('modifica ed eliminazione di un incasso ricalcolano tutto', function () {
-  var a = inc('andrea', 400), b = inc('benny', 400), paia = quattroSpedite();
-  var r1 = run(paia, [a, b]);
-  var a2 = JSON.parse(JSON.stringify(a)); a2.importo_cent = 30000; a2.persona = 'benny';
-  var r2 = run(paia, [a2, b]);
-  eq(r2.incassi.perPersona, { andrea: 0, benny: 70000 }); eq(r2.incassi.differenza, -10000);
-  var r3 = run(paia, [b]);
-  eq(r3.incassi.totale, 40000); eq(r3.incassi.stato, 'arancione');
-  eq(r1.economia, r3.economia, 'gli incassi non cambiano il conto economico');
+test('cambiare chi ha incassato sposta i saldi, non il conto economico', function () {
+  var r1 = run(quattroSpedite(), 'andrea'), r2 = run(quattroSpedite(), ['benny', 'andrea', 'andrea', 'andrea']);
+  eq(r1.economia, r2.economia);
+  eq(r2.saldi.andrea - r1.saldi.andrea, 20000); eq(r1.saldi.benny - r2.saldi.benny, 20000);
 });
-test('riconciliazione per scarpa: pagata, parziale, senza incasso, nessun doppio conteggio', function () {
-  var paia = quattroSpedite();
-  var incassi = [inc('andrea', 300, ['GG-001', 'GG-002'], '2026-12-01'), inc('benny', 250, ['GG-002'], '2026-12-02'), inc('benny', 50, ['GG-009'], '2026-12-03')];
-  var r = run(paia, incassi).incassi;
-  eq(r.perPaio['GG-001'].stato, 'pagata'); eq(r.perPaio['GG-001'].attribuito, 20000);
-  eq(r.perPaio['GG-002'].stato, 'pagata'); eq(r.perPaio['GG-002'].attribuito, 20000, 'mai oltre il prezzo');
-  eq(r.perPaio['GG-003'].stato, 'non_associata');
-  eq(r.avvisi.filter(function (a) { return a.tipo === 'eccedente'; })[0].importo, 15000);
-  eq(r.avvisi.filter(function (a) { return a.tipo === 'non_venduta'; })[0].paio, 'GG-009');
-  eq(r.totale, 60000, 'ogni pagamento contato una sola volta');
-  var p = run(paia, [inc('andrea', 50, ['GG-003', 'GG-003'])]).incassi;
-  eq(p.perPaio['GG-003'].stato, 'parziale'); eq(p.perPaio['GG-003'].attribuito, 5000);
+test('incassi per scarpa: ogni prezzo contato una sola volta, prezzo mancante segnalato', function () {
+  var paia = quattroSpedite(); delete paia[2].vendita;
+  var r = run(paia, 'benny').incassi;
+  eq(r.perPaio['GG-001'].stato, 'incassata'); eq(r.perPaio['GG-003'].stato, 'senza_prezzo');
+  eq(r.totale, 60000); eq(r.elenco.length, 3); eq(r.elenco[0], { paio: 'GG-001', nome: 'Modello GG-001', persona: 'benny', importo_cent: 20000, data: '' });
 });
-test('gli incassi sono indipendenti dal flag "pagamento ricevuto" dell\'inventario', function () {
+test('il flag "pagamento ricevuto" dell\'inventario non cambia gli incassi', function () {
   var paia = quattroSpedite(); paia.forEach(function (p) { p.pagamento_ricevuto = true; });
-  var r = run(paia, []);
-  eq(r.incassi.totale, 0); eq(r.incassi.stato, 'arancione');
+  var r = run(paia, null);
+  eq(r.incassi.totale, 0); eq(r.incassi.stato, 'arancione'); eq(r.incassi.daIndicare.length, 4);
 });
 
 log('\nScarpe trattenute');
 test('scarpa trattenuta da Andrea: al costo, nessun profitto fittizio', function () {
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100, tenuta('andrea'));
-  var r = run(paia, [inc('benny', 600)]);
+  var r = run(paia, 'benny');
   var e = r.economia;
   eq([e.ricavi, e.costoVenduto, e.lordo, e.compensoSpedizioni, e.netto, e.gigi], [60000, 30000, 30000, 2100, 27900, 1395]);
   eq(r.persone.andrea.trattenute, 10000); eq(r.persone.andrea.spettanteDenaro, 13253 - 10000);
@@ -143,18 +143,18 @@ test('scarpa trattenuta da Andrea: al costo, nessun profitto fittizio', function
 });
 test('scarpe trattenute da entrambi', function () {
   var paia = quattroSpedite(); paia[2] = paio('GG-003', 100, tenuta('benedetto')); paia[3] = paio('GG-004', 100, tenuta('andrea'));
-  var r = run(paia, [inc('andrea', 200), inc('benny', 200)]);
+  var r = run(paia, ['andrea', 'benny']);
   eq(r.economia.trattenute, { andrea: 10000, benny: 10000, gigi: 0 }); eq(r.incassi.stato, 'verde'); eq(sommaSaldi(r), 0);
   ok(B.verificaChiusura(r).ok, 'chiudibile');
 });
 test('il costo trattenuto include la quota di spedizione d\'acquisto', function () {
   var paia = [paio('GG-1', 100, tenuta('benedetto')), paio('GG-2', 100, spedita(150))];
-  var r = run(paia, [inc('andrea', 150)], null, { spedizione: 10, totale: 210 });
+  var r = run(paia, 'andrea', null, { spedizione: 10, totale: 210 });
   eq(r.persone.benny.trattenute, 10500); eq(sommaSaldi(r), 0);
 });
 test('scarpa tenuta da Gigi: scalata dalla sua quota, anche se il saldo diventa negativo', function () {
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100, tenuta('gianluigi'));
-  var r = run(paia, [inc('benny', 600)]);
+  var r = run(paia, 'benny');
   eq(r.economia.gigi, 1395, 'la quota di Gigi resta il 5% del netto');
   eq(r.gigi, { quota: 1395, trattenute: 10000, saldo: -8605 });
   eq(r.saldi, { andrea: 13253, benny: -4648, gigi: -8605 }); eq(sommaSaldi(r), 0);
@@ -172,7 +172,7 @@ test('le chiavi dei soci del gestionale sono riconosciute', function () {
 });
 test('una scarpa tenuta senza indicare da chi blocca la chiusura', function () {
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100, { stato: 'tenuta' });
-  var r = run(paia, [inc('benny', 600)]);
+  var r = run(paia, 'benny');
   eq(r.righe[3].tipo, 'trattenuta'); eq(r.righe[3].trattenutaDa, null); eq(r.conteggi.trattenuteDa.nessuno, 1);
   eq(r.residuo, 10000, 'il costo non è assegnato a nessuno');
   ok(B.verificaTrasferimenti(r.saldiCompensabili, r.trasferimenti));
@@ -183,61 +183,61 @@ test('una scarpa tenuta senza indicare da chi blocca la chiusura', function () {
 
 log('\nSpedizioni e consegne a mano');
 test('vendite esclusivamente spedite: 7 € a paio per Benny', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 800)]);
+  var r = run(quattroSpedite(), 'andrea');
   eq(r.conteggi.spedite, 4); eq(r.conteggi.mano, 0); eq(r.economia.compensoSpedizioni, 2800); eq(r.persone.benny.compensi, 2800);
 });
 test('vendite esclusivamente consegnate a mano: nessun compenso', function () {
   var paia = [1, 2, 3, 4].map(function (i) { return paio('GG-00' + i, 100, aMano(200)); });
-  var r = run(paia, [inc('andrea', 800)]);
+  var r = run(paia, 'andrea');
   var e = r.economia;
   eq(r.conteggi.mano, 4); eq(e.compensoSpedizioni, 0); eq(e.netto, 40000); eq(e.gigi, 2000); eq([e.quotaAndrea, e.quotaBenny], [19000, 19000]);
   eq(r.saldi, { andrea: -61000, benny: 59000, gigi: 2000 });
 });
 test('compenso di spedizione e percentuali configurabili', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 800)], { gigi_percentuale: 10, quota_andrea_percentuale: 60, compenso_spedizione_cent: 1000 });
+  var r = run(quattroSpedite(), 'andrea', { gigi_percentuale: 10, quota_andrea_percentuale: 60, compenso_spedizione_cent: 1000 });
   var e = r.economia;
   eq([e.compensoSpedizioni, e.netto, e.gigi, e.distribuibile, e.quotaAndrea, e.quotaBenny], [4000, 36000, 3600, 32400, 19440, 12960]);
   eq(sommaSaldi(r), 0);
 });
 test('modifica dello stato di una scarpa nell\'inventario', function () {
   var paia = quattroSpedite();
-  var prima = run(paia, [inc('andrea', 800)]);
+  var prima = run(paia, 'andrea');
   paia[0].modalita_consegna = 'A mano';                       // da spedita a consegnata a mano
-  var dopo = run(paia, [inc('andrea', 800)]);
+  var dopo = run(paia, 'andrea');
   eq(dopo.economia.compensoSpedizioni, prima.economia.compensoSpedizioni - 700);
   paia[1].stato = 'disponibile'; delete paia[1].vendita;      // vendita annullata
-  var r = run(paia, [inc('andrea', 800)]);
-  eq(r.conteggi.disponibili, 1); eq(r.economia.ricavi, 60000); eq(r.incassi.stato, 'rosso');
+  var r = run(paia, 'andrea');
+  eq(r.conteggi.disponibili, 1); eq(r.economia.ricavi, 60000); eq(r.incassi.totale, 60000, 'la vendita annullata non conta più come incasso');
   eq(r.persone.benny.capitaleInMagazzino, 10000, 'il capitale della scarpa invenduta resta in magazzino');
   paia[2].stato = 'venduto';                                 // venduta ma non ancora consegnata
-  var r2 = run(paia, []);
+  var r2 = run(paia, null);
   eq(r2.conteggi.inAttesa, 1); eq(r2.economia.compensoSpedizioni, 700, 'resta spedita solo GG-004');
 });
 test('concluso senza modalità né tracking: da classificare', function () {
-  var r = run([paio('GG-1', 100, { stato: 'concluso', vendita: 200 })], [inc('andrea', 200)], null, { spedizione: 0, totale: 100 });
+  var r = run([paio('GG-1', 100, { stato: 'concluso', vendita: 200 })], 'andrea', null, { spedizione: 0, totale: 100 });
   eq(r.conteggi.nonClassificate, 1); eq(r.economia.compensoSpedizioni, 0);
   ok(!B.verificaChiusura(r).ok);
 });
 
 log('\nCapitale');
 test('anticipi di default dal gestionale: Benny ha anticipato il totale dell\'acquisto', function () {
-  var r = run(quattroSpedite(), []);
+  var r = run(quattroSpedite(), null);
   eq(r.config.anticipiFonte, 'gestionale'); eq(r.config.anticipi, { andrea: 0, benny: 40000 });
 });
 test('capitale iniziale anticipato in proporzioni differenti', function () {
   var cfg = { anticipi_cent: { andrea: 10000, benny: 30000 } };
-  var r = run(quattroSpedite(), [inc('andrea', 400), inc('benny', 400)], cfg);
+  var r = run(quattroSpedite(), ['andrea', 'andrea', 'benny', 'benny'], cfg);
   eq(r.persone.andrea.capitale, 10000); eq(r.persone.benny.capitale, 30000);
   eq(r.saldi, { andrea: -12330, benny: 10470, gigi: 1860 }); eq(sommaSaldi(r), 0);
   // durante le vendite il capitale fermo in magazzino si divide in proporzione agli anticipi
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100);
-  var p = run(paia, [inc('andrea', 600)], cfg);
+  var p = run(paia, 'andrea', cfg);
   eq([p.persone.andrea.capitale, p.persone.benny.capitale], [7500, 22500]);
   eq([p.persone.andrea.capitaleInMagazzino, p.persone.benny.capitaleInMagazzino], [2500, 7500]);
   eq(sommaSaldi(p), 0);
 });
 test('anticipi diversi dal costo totale: incoerenza segnalata', function () {
-  var r = run(quattroSpedite(), [inc('andrea', 800)], { anticipi_cent: { andrea: 10000, benny: 10000 } });
+  var r = run(quattroSpedite(), 'andrea', { anticipi_cent: { andrea: 10000, benny: 10000 } });
   eq(r.residuo, -20000);
   var c = B.verificaChiusura(r).controlli.filter(function (x) { return x.id === 'coerenza'; })[0];
   ok(!c.ok); ok(/anticipi/.test(c.dettaglio));
@@ -246,7 +246,7 @@ test('anticipi diversi dal costo totale: incoerenza segnalata', function () {
 log('\nProfitto negativo o nullo');
 test('profitto negativo: Gigi non riceve commissioni negative, la perdita si divide', function () {
   var paia = [1, 2, 3, 4].map(function (i) { return paio('GG-00' + i, 100, spedita(80)); });
-  var r = run(paia, [inc('andrea', 320)]);
+  var r = run(paia, 'andrea');
   var e = r.economia;
   eq([e.lordo, e.netto, e.gigi, e.distribuibile, e.quotaAndrea, e.quotaBenny], [-8000, -10800, 0, -10800, -5400, -5400]);
   eq(r.saldi, { andrea: -37400, benny: 37400, gigi: 0 });
@@ -254,13 +254,13 @@ test('profitto negativo: Gigi non riceve commissioni negative, la perdita si div
 });
 test('profitto nullo', function () {
   var paia = [1, 2].map(function (i) { return paio('GG-00' + i, 100, aMano(100)); });
-  var r = run(paia, [inc('benny', 200)], null, { spedizione: 0, totale: 200 });
+  var r = run(paia, 'benny', null, { spedizione: 0, totale: 200 });
   eq([r.economia.netto, r.economia.gigi, r.economia.distribuibile], [0, 0, 0]);
   eq(r.saldi, { andrea: 0, benny: 0, gigi: 0 }); eq(r.trasferimenti, []);
 });
 test('profitto lordo positivo ma netto negativo per il compenso spedizioni', function () {
   var paia = [paio('GG-1', 100, spedita(105))];
-  var r = run(paia, [inc('benny', 105)], null, { spedizione: 0, totale: 100 });
+  var r = run(paia, 'benny', null, { spedizione: 0, totale: 100 });
   eq([r.economia.lordo, r.economia.netto, r.economia.gigi], [500, -200, 0]);
   eq(r.persone.benny.compensi, 700); eq(sommaSaldi(r), 0);
 });
@@ -308,19 +308,20 @@ test('invarianti su 500 scenari casuali (somma saldi = scarto incassi + scarto a
   var seed = 42;
   function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
   for (var k = 0; k < 500; k++) {
-    var np = 1 + rnd(8), paia = [], incassi = [];
+    var np = 1 + rnd(8), paia = [];
     for (var i = 0; i < np; i++) {
       var x = rnd(5), p = paio('GG-' + (i + 1), 50 + rnd(10000) / 100);
       if (x === 1) { p.stato = 'spedito'; p.modalita_consegna = 'Spedizione'; p.vendita = rnd(40000) / 100; }
       if (x === 2) { p.stato = 'concluso'; p.modalita_consegna = 'A mano'; p.vendita = rnd(40000) / 100; }
       if (x === 3) { p.stato = 'tenuta'; p.tenuta_da = ['andrea', 'benedetto', 'gianluigi'][rnd(3)]; }
+      p.assegnazione = ['andrea', 'benny', 'entrambi', 'nessuno'][rnd(4)];
+      if (rnd(3) === 0) p.incassato_da = rnd(2) ? 'andrea' : 'benny';
       paia.push(p);
     }
-    for (i = 0; i < rnd(4); i++) incassi.push(inc(rnd(2) ? 'andrea' : 'benny', 1 + rnd(50000) / 100));
     var sped = rnd(5000), tot = paia.reduce(function (s, p) { return s + Math.round(p.pagato * 100); }, 0) + sped;
     var cfg = { gigi_percentuale: rnd(1001) / 100, quota_andrea_percentuale: rnd(101), compenso_spedizione_cent: rnd(1500), anticipi_cent: { andrea: rnd(tot + 1), benny: 0 } };
     cfg.anticipi_cent.benny = tot - cfg.anticipi_cent.andrea;
-    var r = run(paia, incassi, cfg, { spedizione: sped / 100, totale: tot / 100 });
+    var r = run(paia, null, cfg, { spedizione: sped / 100, totale: tot / 100 });
     eq(sommaSaldi(r), r.residuo);
     eq(r.residuo, (r.economia.anticipiTotale - r.economia.costoTotale) - r.incassi.differenza);
     eq(r.economia.costoTotale, tot);
@@ -328,18 +329,20 @@ test('invarianti su 500 scenari casuali (somma saldi = scarto incassi + scarto a
     eq(r.economia.quotaAndrea + r.economia.quotaBenny, r.economia.distribuibile);
     ok(B.verificaTrasferimenti(r.saldiCompensabili, r.trasferimenti));
     ok(r.trasferimenti.length <= 2);
+    eq(r.incassi.vendite, r.economia.ricavi);
+    eq(r.incassi.perPersona.andrea + r.incassi.perPersona.benny, r.incassi.totale);
   }
 });
 
 log('\nChiusura definitiva');
 test('chiusura consentita quando tutto è coerente, con snapshot completo', function () {
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100, tenuta('benedetto'));
-  var incassi = [inc('andrea', 350, ['GG-001', 'GG-002']), inc('benny', 250, ['GG-002', 'GG-003'])];
-  var input = { paia: paia, acquisto: ACQ, incassi: incassi, config: null };
+  paia[0].assegnazione = 'andrea'; paia[1].assegnazione = 'entrambi'; paia[1].incassato_da = 'benny'; paia[2].assegnazione = 'benny';
+  var input = { paia: paia, acquisto: ACQ, config: null };
   var r = B.calcola(input), v = B.verificaChiusura(r);
   ok(v.ok, JSON.stringify(v.controlli.filter(function (c) { return !c.ok; })));
   var s = B.creaSnapshot(input, r, { chiuso_il: '2026-12-14T10:00:00.000Z', chiuso_da: 'andrea' });
-  eq(s.saldi, r.saldi); eq(s.trasferimenti, r.trasferimenti); eq(s.paia.length, 4); eq(s.incassi.length, 2);
+  eq(s.saldi, r.saldi); eq(s.trasferimenti, r.trasferimenti); eq(s.paia.length, 4); eq(s.incassi.length, 3); eq(s.paia[1].incassato_da, 'benny');
   eq(s.chiuso_da, 'andrea'); eq(s.config.anticipi, { andrea: 0, benny: 40000 });
   var copia = JSON.parse(JSON.stringify(s));
   eq(B.csv(copia).split('\n')[0], 'Bilancio Golden Goose;', 'CSV generabile anche dallo snapshot salvato');
@@ -347,22 +350,22 @@ test('chiusura consentita quando tutto è coerente, con snapshot completo', func
 });
 test('chiusura negata: scarpe ancora da vendere', function () {
   var paia = quattroSpedite(); paia[3] = paio('GG-004', 100);
-  var r = run(paia, [inc('andrea', 600)]), v = B.verificaChiusura(r);
+  var r = run(paia, 'andrea'), v = B.verificaChiusura(r);
   ok(!v.ok); ok(!v.controlli[0].ok); ok(/GG-004/.test(v.controlli[0].dettaglio));
   throws(function () { B.creaSnapshot({ paia: paia }, r, { chiuso_il: 'x', chiuso_da: 'andrea' }); });
 });
 test('chiusura negata: vendita non ancora consegnata', function () {
   var paia = quattroSpedite(); paia[0].stato = 'venduto';
-  var v = B.verificaChiusura(run(paia, [inc('andrea', 800)]));
+  var v = B.verificaChiusura(run(paia, 'andrea'));
   ok(!v.ok); ok(!v.controlli.filter(function (c) { return c.id === 'consegne'; })[0].ok);
 });
 test('chiusura negata: prezzo di vendita mancante', function () {
   var paia = quattroSpedite(); delete paia[0].vendita;
-  var v = B.verificaChiusura(run(paia, [inc('andrea', 600)]));
+  var v = B.verificaChiusura(run(paia, 'andrea'));
   ok(!v.controlli.filter(function (c) { return c.id === 'dati'; })[0].ok);
 });
-test('chiusura negata: incassi non riconciliati', function () {
-  var v = B.verificaChiusura(run(quattroSpedite(), [inc('andrea', 799.99)]));
+test('chiusura negata: manca chi ha incassato una vendita', function () {
+  var v = B.verificaChiusura(run(quattroSpedite(), ['andrea', 'andrea', 'entrambi', 'benny']));
   ok(!v.controlli.filter(function (c) { return c.id === 'incassi'; })[0].ok);
 });
 
@@ -370,7 +373,7 @@ log('\nInventario completo');
 test('34 paia con spedizione d\'acquisto non divisibile: costi coerenti con il totale, al centesimo', function () {
   var paia = [], sub = 0;
   for (var i = 0; i < 34; i++) { var v = 90 + (i * 7) % 50; sub += v; paia.push(paio('GG-' + String(i + 1).padStart(3, '0'), v)); }
-  var r = run(paia, [], null, { spedizione: 75, subtotale: sub, totale: sub + 75 });
+  var r = run(paia, null, null, { spedizione: 75, subtotale: sub, totale: sub + 75 });
   eq(r.economia.costoTotale, (sub + 75) * 100); eq(r.economia.magazzinoCosto, (sub + 75) * 100); eq(r.persone.benny.capitale, 0);
   eq(r.saldi, { andrea: 0, benny: 0, gigi: 0 }); eq(r.completamento, 0);
 });
