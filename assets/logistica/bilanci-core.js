@@ -14,7 +14,7 @@
   var PERSONE = ['andrea', 'benny'];
   var PARTECIPANTI = ['andrea', 'benny', 'gigi'];
   var NOMI = { andrea: 'Andrea', benny: 'Benny', gigi: 'Gigi' };
-  var STATI_VENDUTI = ['venduto', 'spedito', 'concluso'];
+  var STATI_IN_CORSO = ['venduto', 'spedito'];   // vendute ma non ancora concluse: non entrano nei conti
   var SPEDIZIONE = 'Spedizione';
   var A_MANO = 'A mano';
   var DEFAULTS = { gigi_percentuale: 5, quota_andrea_percentuale: 50, compenso_spedizione_cent: 700 };
@@ -119,26 +119,26 @@
 
   /**
    * Classifica un paio per il bilancio.
-   * tipo: venduta | trattenuta | disponibile
+   * tipo: venduta (solo stato "concluso": i soldi sono sul conto) | in_corso (venduta o spedita, non conclusa)
+   *       | trattenuta | disponibile
    * Le scarpe tenute sono quelle con stato "tenuta" nell'inventario; tenuta_da usa le chiavi dei soci
    * del gestionale (andrea, benedetto, gianluigi). trattenutaDa = null se la persona non è indicata.
-   * consegna (solo vendute): spedita | mano | in_attesa (venduta ma non ancora consegnata) | non_classificata
+   * consegna (solo vendute concluse): spedita | mano | non_classificata
    * Stesse regole dell'inventario per la quota spedizioni di Benny.
    */
   var SOCI = { andrea: 'andrea', benedetto: 'benny', benny: 'benny', gianluigi: 'gigi', gigi: 'gigi' };
   function classifica(p) {
     var tenuta = p.stato === 'tenuta';
     var tr = tenuta ? SOCI[String(p.tenuta_da || '').toLowerCase()] || null : null;
-    var venduto = STATI_VENDUTI.indexOf(p.stato) !== -1;
     var consegna = null;
     if (tenuta) return { tipo: 'trattenuta', trattenutaDa: tr, conflitto: false, consegna: null };
-    if (venduto) {
-      if (p.stato === 'venduto') consegna = 'in_attesa';
-      else if (p.modalita_consegna === A_MANO) consegna = 'mano';
-      else if (p.modalita_consegna === SPEDIZIONE || p.stato === 'spedito' || p.data_spedizione || p.tracking) consegna = 'spedita';
+    if (STATI_IN_CORSO.indexOf(p.stato) !== -1) return { tipo: 'in_corso', trattenutaDa: null, conflitto: false, consegna: null };
+    if (p.stato === 'concluso') {
+      if (p.modalita_consegna === A_MANO) consegna = 'mano';
+      else if (p.modalita_consegna === SPEDIZIONE || p.data_spedizione || p.tracking) consegna = 'spedita';
       else consegna = 'non_classificata';
     }
-    return { tipo: venduto ? 'venduta' : 'disponibile', trattenutaDa: null, conflitto: false, consegna: consegna };
+    return { tipo: consegna ? 'venduta' : 'disponibile', trattenutaDa: null, conflitto: false, consegna: consegna };
   }
 
   /* ---------------- impostazioni ---------------- */
@@ -299,18 +299,19 @@
     var costi = costiPaia(paia, acquisto);
 
     var righe = paia.map(function (p) {
-      var c = classifica(p), k = costi[p.id], ci = c.tipo === 'venduta' ? chiIncassa(p) : { persona: null, fonte: null };
+      var c = classifica(p), k = costi[p.id], ci = c.tipo === 'venduta' || c.tipo === 'in_corso' ? chiIncassa(p) : { persona: null, fonte: null };
       return {
         id: p.id, nome: p.nome || '', codice: p.codice || '', taglia: p.taglia, sesso: p.sesso || '', stato: p.stato,
         modalita: p.modalita_consegna || '', tipo: c.tipo, consegna: c.consegna, trattenutaDa: c.trattenutaDa, conflitto: c.conflitto,
         pagato: k.pagato, quotaSpedizione: k.quotaSpedizione, costo: k.costo, listino: toCents(p.listino),
-        vendita: c.tipo === 'venduta' ? (isInt(p._venditaCent) ? p._venditaCent : toCents(p.vendita)) : 0,
+        vendita: c.tipo === 'venduta' || c.tipo === 'in_corso' ? (isInt(p._venditaCent) ? p._venditaCent : toCents(p.vendita)) : 0,
         incassatoDa: ci.persona, fonteIncasso: ci.fonte, dataVendita: p.data_vendita || ''
       };
     });
     var vendute = righe.filter(function (r) { return r.tipo === 'venduta'; });
     var trattenute = righe.filter(function (r) { return r.tipo === 'trattenuta'; });
     var disponibili = righe.filter(function (r) { return r.tipo === 'disponibile'; });
+    var inCorso = righe.filter(function (r) { return r.tipo === 'in_corso'; });
     function n(c) { return vendute.filter(function (r) { return r.consegna === c; }).length; }
     function nT(k) { return trattenute.filter(function (r) { return r.trattenutaDa === k; }).length; }
 
@@ -327,8 +328,8 @@
     var quotaA = quota(distribuibile, cfg.quotaAndreaBp);
     var quotaB = distribuibile - quotaA;                              // il centesimo di arrotondamento va a Benny
 
-    // 8: capitale. Quello ancora fermo in magazzino rientrerà quando le scarpe saranno vendute o trattenute.
-    var magazzino = sum(disponibili, function (r) { return r.costo; });
+    // 8: capitale. Quello ancora fermo nelle scarpe non vendute o non concluse rientrerà alla conclusione.
+    var magazzino = sum(disponibili, function (r) { return r.costo; }) + sum(inCorso, function (r) { return r.costo; });
     var anticipiTot = cfg.anticipi.andrea + cfg.anticipi.benny;
     var capitale = allocate(anticipiTot - magazzino, [cfg.anticipi.andrea, cfg.anticipi.benny]);
 
@@ -356,16 +357,16 @@
     var trasferimenti = compensa(compensabili);
 
     return {
-      config: cfg, righe: righe, vendute: vendute, trattenute: trattenute, disponibili: disponibili,
+      config: cfg, righe: righe, vendute: vendute, trattenute: trattenute, disponibili: disponibili, inCorso: inCorso,
       conteggi: {
-        totale: righe.length, vendute: vendute.length, trattenute: trattenute.length, disponibili: disponibili.length,
-        spedite: nSpedite, mano: n('mano'), inAttesa: n('in_attesa'), nonClassificate: n('non_classificata'),
+        totale: righe.length, vendute: vendute.length, trattenute: trattenute.length, disponibili: disponibili.length, inCorso: inCorso.length,
+        spedite: nSpedite, mano: n('mano'), nonClassificate: n('non_classificata'),
         trattenuteDa: { andrea: nT('andrea'), benny: nT('benny'), gigi: nT('gigi'), nessuno: nT(null) }
       },
       economia: {
         ricavi: ricavi, costoVenduto: costoVenduto, costoTotale: costoTotale, totaleAcquisto: toCents(acquisto.totale),
         lordo: lordo, compensoSpedizioni: compenso, netto: netto, gigi: gigi, distribuibile: distribuibile,
-        quotaAndrea: quotaA, quotaBenny: quotaB, magazzinoCosto: magazzino, magazzinoListino: sum(disponibili, function (r) { return r.listino; }),
+        quotaAndrea: quotaA, quotaBenny: quotaB, magazzinoCosto: magazzino, inCorsoValore: sum(inCorso, function (r) { return r.vendita; }), magazzinoListino: sum(disponibili, function (r) { return r.listino; }),
         anticipiTotale: anticipiTot, trattenute: tratt
       },
       incassi: ric, persone: persone, gigi: { quota: gigi, trattenute: tratt.gigi, saldo: gigi - tratt.gigi },
@@ -380,9 +381,11 @@
    */
   function proiezione(input, prezzoMedioCent) {
     var paia = (input.paia || []).map(function (p) {
-      if (classifica(p).tipo !== 'disponibile') return p;
+      var t = classifica(p).tipo;
+      if (t !== 'disponibile' && t !== 'in_corso') return p;
       var q = {}; Object.keys(p).forEach(function (k) { q[k] = p[k]; });
-      q.stato = 'spedito'; q.modalita_consegna = SPEDIZIONE; q._venditaCent = Math.max(0, prezzoMedioCent | 0);
+      q.stato = 'concluso'; if (t === 'disponibile' || !q.modalita_consegna) q.modalita_consegna = SPEDIZIONE;
+      if (t === 'disponibile') q._venditaCent = Math.max(0, prezzoMedioCent | 0);
       return q;
     });
     var r = calcola({ paia: paia, acquisto: input.acquisto, config: input.config });
@@ -397,12 +400,14 @@
     function add(id, label, ok, dettaglio) { ctrl.push({ id: id, label: label, ok: !!ok, dettaglio: ok ? '' : dettaglio }); }
     function ids(a) { return a.map(function (r) { return r.id; }).join(', '); }
 
-    add('inventario', 'Tutte le scarpe sono vendute o trattenute', c.disponibili === 0,
-      c.disponibili + (c.disponibili === 1 ? ' paio ancora da vendere: ' : ' paia ancora da vendere: ') + ids(res.disponibili));
+    var aperte = [];
+    if (c.disponibili) aperte.push(c.disponibili + (c.disponibili === 1 ? ' paio ancora da vendere: ' : ' paia ancora da vendere: ') + ids(res.disponibili));
+    if (c.inCorso) aperte.push(c.inCorso + (c.inCorso === 1 ? ' vendita non ancora conclusa: ' : ' vendite non ancora concluse: ') + ids(res.inCorso));
+    add('inventario', 'Tutte le scarpe sono vendute e concluse, o tenute', !aperte.length, aperte.join(' · '));
 
     var nonConsegnate = res.vendute.filter(function (r) { return r.consegna !== 'spedita' && r.consegna !== 'mano'; });
-    add('consegne', 'Ogni vendita è spedita o consegnata a mano', !nonConsegnate.length,
-      'Da classificare o ancora da consegnare: ' + ids(nonConsegnate));
+    add('consegne', 'Per ogni vendita conclusa è indicato se spedita o a mano', !nonConsegnate.length,
+      'Modalità di consegna da indicare: ' + ids(nonConsegnate));
 
     add('incassi', 'Per ogni vendita è indicato chi ha incassato', !res.incassi.daIndicare.length,
       'Da indicare (Andrea o Benny) per ' + res.incassi.daIndicare.join(', '));
@@ -477,7 +482,7 @@
       return { id: x.id, nome: x.nome, codice: x.codice, taglia: x.taglia, stato: x.stato, tipo: x.tipo, consegna: x.consegna, trattenuta_da: x.trattenutaDa, costo_cent: x.costo, vendita_cent: x.vendita, incassato_da: x.incassatoDa };
     });
   }
-  var CONSEGNE = { spedita: 'Spedita', mano: 'Consegnata a mano', in_attesa: 'Da consegnare', non_classificata: 'Da classificare' };
+  var CONSEGNE = { spedita: 'Spedita', mano: 'Consegnata a mano', non_classificata: 'Da classificare' };
 
   /** CSV (separatore ";", decimali con virgola: si apre direttamente in Excel italiano). */
   function csv(r, meta) {
@@ -507,6 +512,12 @@
       row('');
       row('Ancora da vendere', 'Modello', 'Taglia', '', 'Costo di acquisto (EUR)');
       disp.forEach(function (p) { row(p.id, p.nome, p.taglia, '', centsCsv(p.costo_cent)); });
+    }
+    var aperte = paia.filter(function (p) { return p.tipo === 'in_corso'; });
+    if (aperte.length) {
+      row('');
+      row('Vendite non ancora concluse', 'Modello', 'Taglia', '', 'Prezzo di vendita (EUR)');
+      aperte.forEach(function (p) { row(p.id, p.nome, p.taglia, '', centsCsv(p.vendita_cent)); });
     }
     var inc = r.incassi && r.incassi.elenco ? r.incassi.elenco : r.incassi;
     if (inc && inc.length != null) {

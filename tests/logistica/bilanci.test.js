@@ -25,7 +25,7 @@ function paio(id, pagato, extra) {
   return p;
 }
 function tenuta(chi) { return { stato: 'tenuta', tenuta_da: chi, data_tenuta: '2026-12-01' }; }
-function spedita(prezzo) { return { stato: 'spedito', modalita_consegna: 'Spedizione', vendita: prezzo }; }
+function spedita(prezzo) { return { stato: 'concluso', modalita_consegna: 'Spedizione', vendita: prezzo }; }
 function aMano(prezzo) { return { stato: 'concluso', modalita_consegna: 'A mano', vendita: prezzo }; }
 var ACQ = { spedizione: 0, totale: 400 };
 function quattroSpedite() { return [1, 2, 3, 4].map(function (i) { return paio('GG-00' + i, 100, spedita(200)); }); }
@@ -124,6 +124,23 @@ test('incassi per scarpa: ogni prezzo contato una sola volta, prezzo mancante se
   eq(r.perPaio['GG-001'].stato, 'incassata'); eq(r.perPaio['GG-003'].stato, 'senza_prezzo');
   eq(r.totale, 60000); eq(r.elenco.length, 3); eq(r.elenco[0], { paio: 'GG-001', nome: 'Modello GG-001', persona: 'benny', importo_cent: 20000, data: '' });
 });
+test('venduta o spedita ma non conclusa: non entra nei conti', function () {
+  var paia = quattroSpedite(); paia[2].stato = 'spedito'; paia[3].stato = 'venduto';
+  var r = run(paia, 'andrea');
+  eq(r.righe[2].tipo, 'in_corso'); eq(r.righe[3].tipo, 'in_corso');
+  eq(r.conteggi.vendute, 2); eq(r.conteggi.inCorso, 2); eq(r.economia.inCorsoValore, 40000);
+  eq(r.incassi.perPersona, { andrea: 40000, benny: 0 }, 'solo le 2 concluse sono sul conto');
+  eq([r.economia.ricavi, r.economia.compensoSpedizioni], [40000, 1400], 'nessun ricavo né compenso finché non è conclusa');
+  eq(r.persone.benny.capitaleInMagazzino, 20000, 'il costo delle non concluse è ancora capitale da recuperare');
+  eq(r.residuo, 0, 'i conti tornano anche durante le vendite'); eq(sommaSaldi(r), 0);
+  ok(/Vendite non ancora concluse/.test(B.csv(r)));
+  paia[2].stato = 'concluso';
+  eq(run(paia, 'andrea').incassi.perPersona.andrea, 60000, 'appena conclusa entra nel conto');
+});
+test('concluso senza vendita registrata resta fuori dai conti solo se manca il prezzo', function () {
+  var r = run([paio('GG-1', 100, { stato: 'concluso', modalita_consegna: 'A mano' })], 'benny', null, { spedizione: 0, totale: 100 });
+  eq(r.incassi.perPaio['GG-1'].stato, 'senza_prezzo'); ok(!B.verificaChiusura(r).ok);
+});
 test('il flag "pagamento ricevuto" dell\'inventario non cambia gli incassi', function () {
   var paia = quattroSpedite(); paia.forEach(function (p) { p.pagamento_ricevuto = true; });
   var r = run(paia, null);
@@ -209,9 +226,9 @@ test('modifica dello stato di una scarpa nell\'inventario', function () {
   var r = run(paia, 'andrea');
   eq(r.conteggi.disponibili, 1); eq(r.economia.ricavi, 60000); eq(r.incassi.totale, 60000, 'la vendita annullata non conta più come incasso');
   eq(r.persone.benny.capitaleInMagazzino, 10000, 'il capitale della scarpa invenduta resta in magazzino');
-  paia[2].stato = 'venduto';                                 // venduta ma non ancora consegnata
+  paia[2].stato = 'venduto';                                 // venduta ma non ancora conclusa
   var r2 = run(paia, null);
-  eq(r2.conteggi.inAttesa, 1); eq(r2.economia.compensoSpedizioni, 700, 'resta spedita solo GG-004');
+  eq(r2.conteggi.inCorso, 1); eq(r2.economia.compensoSpedizioni, 700, 'resta conclusa e spedita solo GG-004');
 });
 test('concluso senza modalità né tracking: da classificare', function () {
   var r = run([paio('GG-1', 100, { stato: 'concluso', vendita: 200 })], 'andrea', null, { spedizione: 0, totale: 100 });
@@ -311,8 +328,9 @@ test('invarianti su 500 scenari casuali (somma saldi = scarto incassi + scarto a
     var np = 1 + rnd(8), paia = [];
     for (var i = 0; i < np; i++) {
       var x = rnd(5), p = paio('GG-' + (i + 1), 50 + rnd(10000) / 100);
-      if (x === 1) { p.stato = 'spedito'; p.modalita_consegna = 'Spedizione'; p.vendita = rnd(40000) / 100; }
+      if (x === 1) { p.stato = rnd(3) ? 'concluso' : 'spedito'; p.modalita_consegna = 'Spedizione'; p.vendita = rnd(40000) / 100; }
       if (x === 2) { p.stato = 'concluso'; p.modalita_consegna = 'A mano'; p.vendita = rnd(40000) / 100; }
+      if (x === 4 && rnd(2)) { p.stato = 'venduto'; p.vendita = rnd(40000) / 100; }
       if (x === 3) { p.stato = 'tenuta'; p.tenuta_da = ['andrea', 'benedetto', 'gianluigi'][rnd(3)]; }
       p.assegnazione = ['andrea', 'benny', 'entrambi', 'nessuno'][rnd(4)];
       if (rnd(3) === 0) p.incassato_da = rnd(2) ? 'andrea' : 'benny';
@@ -354,10 +372,11 @@ test('chiusura negata: scarpe ancora da vendere', function () {
   ok(!v.ok); ok(!v.controlli[0].ok); ok(/GG-004/.test(v.controlli[0].dettaglio));
   throws(function () { B.creaSnapshot({ paia: paia }, r, { chiuso_il: 'x', chiuso_da: 'andrea' }); });
 });
-test('chiusura negata: vendita non ancora consegnata', function () {
-  var paia = quattroSpedite(); paia[0].stato = 'venduto';
+test('chiusura negata: vendita non ancora conclusa', function () {
+  var paia = quattroSpedite(); paia[0].stato = 'spedito';
   var v = B.verificaChiusura(run(paia, 'andrea'));
-  ok(!v.ok); ok(!v.controlli.filter(function (c) { return c.id === 'consegne'; })[0].ok);
+  ok(!v.ok); var c = v.controlli.filter(function (x) { return x.id === 'inventario'; })[0];
+  ok(!c.ok); ok(/non ancora conclusa: GG-001/.test(c.dettaglio));
 });
 test('chiusura negata: prezzo di vendita mancante', function () {
   var paia = quattroSpedite(); delete paia[0].vendita;
