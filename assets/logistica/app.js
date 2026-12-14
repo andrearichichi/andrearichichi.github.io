@@ -625,7 +625,7 @@
   var GUIDA_LISTA = [
     { t: 'Benvenuto 👋', d: 'In un minuto ti mostro come funziona. Usa Avanti, oppure le frecce della tastiera.' },
     { s: '#lg-bell', t: 'Attività', d: 'Tutto quello che succede, con nome e ora. Il numero rosso sono le novità fatte dagli altri.' },
-    { s: '.lg-kpis', t: 'Numeri chiave', d: 'Speso, paia da vendere, incassato e guadagno. Si aggiornano da soli.' },
+    { s: '.lg-kpis', t: 'Numeri chiave', d: 'Incasso lordo, vendita media, incassato e guadagno. Si aggiornano da soli.' },
     { s: '.lg-pipe', t: 'Filtra per stato', d: 'Tocca uno stato per vedere solo quelle paia. Tocca “Tutte” per tornare all’elenco completo.' },
     { s: '#q', t: 'Cerca', d: 'Scrivi un ID (es. GG-012), un modello o una taglia.' },
     { s: '.lg-card:not([hidden])', t: 'Apri una scarpa', d: 'Tocca la scheda per registrare vendita, spedizione e chiusura.' },
@@ -751,7 +751,7 @@
 
   function renderList() {
     var paia = S.paia, imp = S.imp;
-    var tot = { costo: 0, listino: 0, incassato: 0, daInc: 0, margine: 0, magListino: 0, vendute: 0, quotaBenny: 0, quotaBennyIncassata: 0 };
+    var tot = { costo: 0, listino: 0, incassato: 0, daInc: 0, margine: 0, vendute: 0, quotaBenny: 0, quotaBennyIncassata: 0, lordo: 0, conPrezzo: 0, min: 0, max: 0 };
     var count = {}, taglie = {}, assegnati = { andrea: 0, benny: 0, entrambi: 0, nessuno: 0 };
     paia.forEach(function (p) {
       var c = calc(p, paia, imp);
@@ -759,18 +759,22 @@
       if (c.venduta) {
         tot.vendute++;
         tot.margine += c.margine;
+        if (c.vendita > 0) {
+          tot.lordo += c.vendita;
+          tot.min = tot.conPrezzo ? Math.min(tot.min, c.vendita) : c.vendita;
+          tot.max = Math.max(tot.max, c.vendita);
+          tot.conPrezzo++;
+        }
         tot.quotaBenny += c.quotaBenny;
         if (c.incassato) {
           tot.incassato += c.netto;
           tot.quotaBennyIncassata += c.quotaBenny;
         } else tot.daInc += c.netto;
       }
-      else if (p.stato !== 'tenuta') tot.magListino += num(p.listino);
       count[p.stato] = (count[p.stato] || 0) + 1;
       taglie[p.taglia] = 1;
       assegnati[p.assegnazione || 'nessuno']++;
     });
-    var keep = paiaTenute(paia, imp);
     var recupero = tot.costo ? 100 * tot.incassato / tot.costo : 0;
     var acq = imp.acquisto || {};
 
@@ -778,8 +782,8 @@
     h += '<header class="lg-head"><h1>Logistica</h1><p class="lg-sub">' + paia.length + ' paia Golden Goose acquistate il ' + esc(dataIt(acq.data)) + '. Clicca un paio per vedere e modificare tutti i dettagli.</p></header>';
 
     h += '<section class="lg-kpis">' +
-      kpi('Speso', eur(tot.costo), paia.length + ' paia, spedizione inclusa') +
-      kpi('Da vendere', (paia.length - tot.vendute - keep.tot) + ' <em>paia</em>', 'Valore di listino ' + eur(tot.magListino) + (keep.tot ? ' · ' + keep.tot + ' tenute dai soci' : '')) +
+      kpi('Incasso lordo', eur(tot.lordo), (tot.vendute === 1 ? '1 paio venduto' : tot.vendute + ' paia vendute') + ', prima delle spese') +
+      kpi('Vendita media', tot.conPrezzo ? eur(tot.lordo / tot.conPrezzo) : '—', tot.conPrezzo > 1 ? 'Da ' + eur(tot.min) + ' a ' + eur(tot.max) + ' a paio' : tot.conPrezzo ? 'Prezzo di 1 paio venduto' : 'Nessuna vendita con prezzo') +
       kpi('Incassato', eur(tot.incassato), tot.daInc > 0 ? 'Ancora da incassare ' + eur(tot.daInc) : (tot.vendute === 1 ? '1 paio venduto' : tot.vendute + ' paia vendute')) +
       '<div class="lg-kpi"><span class="lg-kpi-l">Guadagno netto</span><b class="' + (tot.margine < 0 ? 'neg' : tot.margine > 0 ? 'pos' : '') + '">' + eur(tot.margine) + '</b>' +
       '<div class="lg-bar"><i style="width:' + Math.min(100, recupero) + '%"></i></div><small>Recuperato ' + pct(recupero) + " dell'investimento</small>" +
